@@ -128,7 +128,22 @@ precondition(preferredReadAloudVoice([], voices: voices, names: [], selected: ""
 print("saved voice and fallback ok")
 """)
 
-    def test_device_choice_follows_system_default_and_preserves_explicit_uid(self):
+    def test_automatic_microphone_requires_a_current_output_match(self):
+        source = (ROOT / "Atticus.swift").read_text()
+        policy = source[source.index("struct MicrophoneDevice"):source.index("func listenMic()")]
+        run_swift(self, """import Foundation
+import CoreAudio
+func audioProp<T>(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ zero: T) -> [T] { [] }
+func audioString(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String? { nil }
+""" + policy + """
+let unrelated = MicrophoneDevice(id: 1, uid: "unrelated", name: "Other input", transport: kAudioDeviceTransportTypeBuiltIn)
+precondition(chooseMic("automatic", [unrelated], 999) == nil, "Automatic used an arbitrary input without the current output")
+precondition(chooseMic("gone", [unrelated], 999) == nil, "unavailable manual input bypassed output matching")
+precondition(chooseMic("unrelated", [unrelated], 999)?.id == 1, "available manual input was ignored")
+print("output matching required")
+""")
+
+    def test_device_choice_follows_system_output_and_preserves_explicit_uid(self):
         source = (ROOT / "Atticus.swift").read_text()
         policy = source[source.index("struct MicrophoneDevice"):source.index("func listenMic()")]
         run_swift(self, 
@@ -139,22 +154,51 @@ func audioString(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> St
 """
             + policy
             + """
-let builtIn = MicrophoneDevice(id: 1, uid: "built-in", name: "MacBook Microphone", transport: kAudioDeviceTransportTypeBuiltIn)
-let bluetooth = MicrophoneDevice(id: 2, uid: "bluetooth", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth)
-let usb = MicrophoneDevice(id: 3, uid: "usb", name: "Studio Mic", transport: kAudioDeviceTransportTypeUSB)
-let bluetoothLE = MicrophoneDevice(id: 4, uid: "bluetooth-le", name: "Wireless Mic", transport: kAudioDeviceTransportTypeBluetoothLE)
-let devices = [builtIn, bluetooth, usb, bluetoothLE]
-precondition(chooseMic("usb", devices, 2)?.id == 3, "remembered UID was ignored")
-precondition(chooseMic("built-in", devices, 2)?.id == 1, "explicit built-in input was replaced by the default")
-precondition(chooseMic("bluetooth", devices, 1)?.id == 2, "explicit Bluetooth input was replaced by the default")
-precondition(chooseMic("gone", devices, 2)?.id == 2, "missing choice did not fall back to the system default")
-precondition(chooseMic("automatic", devices, 2)?.id == 2, "Automatic silently replaced the Bluetooth default")
-precondition(chooseMic("automatic", devices, 4)?.id == 4, "Automatic silently replaced the Bluetooth LE default")
-precondition(chooseMic("automatic", devices, 3)?.id == 3, "Automatic ignored the USB default")
-precondition(chooseMic("automatic", devices, 1)?.id == 1, "Automatic ignored the built-in default")
-precondition(chooseMic("automatic", [bluetooth], 2)?.id == 2, "Automatic lost the only available input")
-precondition(chooseMic("automatic", [usb, builtIn], 999)?.id == 3, "missing default did not use the first available input")
-precondition(chooseMic("automatic", [], 2) == nil, "Automatic invented an unavailable input")
+let builtIn = MicrophoneDevice(id: 80, uid: "built-in-input", name: "MacBook Microphone", transport: kAudioDeviceTransportTypeBuiltIn, related: [73, 80])
+let speakers = MicrophoneDevice(id: 73, uid: "built-in-output", name: "MacBook Speakers", transport: kAudioDeviceTransportTypeBuiltIn, hasInput: false, hasOutput: true, related: [73, 80])
+let bluetooth = MicrophoneDevice(id: 134, uid: "opaque-input", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth, related: [134], modelUID: "earbuds-model")
+let headphones = MicrophoneDevice(id: 128, uid: "unrelated-opaque-output", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth, hasInput: false, hasOutput: true, related: [128], modelUID: "earbuds-model")
+let usb = MicrophoneDevice(id: 3, uid: "usb", name: "Studio Mic", transport: kAudioDeviceTransportTypeUSB, hasOutput: true)
+let bluetoothLE = MicrophoneDevice(id: 225, uid: "le-input", name: "Wireless Mic", transport: kAudioDeviceTransportTypeBluetoothLE, modelUID: "le-model")
+let leOutput = MicrophoneDevice(id: 224, uid: "le-output", name: "Wireless Mic", transport: kAudioDeviceTransportTypeBluetoothLE, hasInput: false, hasOutput: true, modelUID: "le-model")
+let monitor = MicrophoneDevice(id: 96, uid: "monitor", name: "Display", transport: kAudioDeviceTransportTypeDisplayPort, hasInput: false, hasOutput: true)
+let devices = [builtIn, speakers, bluetooth, headphones, usb, bluetoothLE, leOutput, monitor]
+precondition(chooseMic("usb", devices, 128)?.id == 3, "remembered UID was ignored")
+precondition(chooseMic("built-in-input", devices, 128)?.id == 80, "explicit input was replaced by the current output")
+precondition(chooseMic("opaque-input", devices, 73)?.id == 134, "explicit Bluetooth input was ignored")
+precondition(chooseMic("gone", devices, 128)?.id == 134, "missing manual choice did not fall back to output matching")
+precondition(chooseMic("automatic", devices, 73)?.id == 80, "split built-in output did not match its reciprocal input")
+precondition(chooseMic("automatic", devices, 128)?.id == 134, "Bluetooth split profiles with opaque UIDs did not match")
+precondition(chooseMic("automatic", devices, 3)?.id == 3, "full-duplex output did not use its same-device input")
+precondition(chooseMic("automatic", devices, 224)?.id == 225, "Bluetooth LE output did not match")
+precondition(chooseMic("automatic", devices, 3)?.id == 3, "full-duplex output did not select its own input")
+precondition(chooseMic("automatic", devices, 96) == nil, "output-only monitor fell back to an unrelated input")
+precondition(chooseMic("automatic", devices, 999) == nil, "stale output ID selected an arbitrary input")
+precondition(chooseMic("automatic", [], 128) == nil, "Automatic invented an unavailable input")
+let sameUIDInput = MicrophoneDevice(id: 31, uid: "shared-opaque-id", name: "Input", transport: kAudioDeviceTransportTypeUSB)
+let sameUIDOutput = MicrophoneDevice(id: 32, uid: "shared-opaque-id", name: "Output", transport: kAudioDeviceTransportTypeUSB, hasInput: false, hasOutput: true)
+precondition(chooseMic("automatic", [sameUIDInput, sameUIDOutput], 32)?.id == 31, "exact UID match was ignored")
+let duplicateUID = MicrophoneDevice(id: 33, uid: "shared-opaque-id", name: "Duplicate input", transport: kAudioDeviceTransportTypeUSB)
+precondition(chooseMic("automatic", [sameUIDInput, duplicateUID, sameUIDOutput], 32) == nil, "ambiguous UID match chose a device")
+let duplicateUSBUID = MicrophoneDevice(id: 34, uid: "usb", name: "Duplicate USB identity", transport: kAudioDeviceTransportTypeUSB)
+precondition(chooseMic("automatic", [usb, duplicateUSBUID], 3)?.id == 3, "exact device ID lost priority over ambiguous UID metadata")
+let duplicateInput = MicrophoneDevice(id: 135, uid: "other-earbuds-input", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth, modelUID: "earbuds-model")
+precondition(chooseMic("automatic", [bluetooth, duplicateInput, headphones], 128) == nil, "same-model duplicate inputs were paired arbitrarily")
+let duplicateOutput = MicrophoneDevice(id: 129, uid: "other-earbuds-output", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth, hasInput: false, hasOutput: true, modelUID: "earbuds-model")
+precondition(chooseMic("automatic", [bluetooth, headphones, duplicateOutput], 128) == nil, "same-model duplicate outputs were paired arbitrarily")
+let wrongName = MicrophoneDevice(id: 136, uid: "different-headphones", name: "Other Headphones", transport: kAudioDeviceTransportTypeBluetooth, modelUID: "earbuds-model")
+precondition(chooseMic("automatic", [wrongName, headphones], 128) == nil, "model UID alone was used as physical identity")
+let wrongTransport = MicrophoneDevice(id: 137, uid: "different-profile", name: "Headphones", transport: kAudioDeviceTransportTypeBluetoothLE, modelUID: "earbuds-model")
+precondition(chooseMic("automatic", [wrongTransport, headphones], 128) == nil, "different transports were paired")
+let emptyModelInput = MicrophoneDevice(id: 138, uid: "unknown-input", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth)
+let emptyModelOutput = MicrophoneDevice(id: 139, uid: "unknown-output", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth, hasInput: false, hasOutput: true)
+precondition(chooseMic("automatic", [emptyModelInput, emptyModelOutput], 139) == nil, "empty model metadata was treated as identity")
+let unrelatedSpeakers = MicrophoneDevice(id: 73, uid: "built-in-output", name: "MacBook Speakers", transport: kAudioDeviceTransportTypeBuiltIn, hasInput: false, hasOutput: true)
+precondition(chooseMic("automatic", [builtIn, unrelatedSpeakers], 73) == nil, "one-sided related device metadata was trusted")
+let secondRelatedInput = MicrophoneDevice(id: 81, uid: "second-related-input", name: "Second mic", transport: kAudioDeviceTransportTypeBuiltIn, related: [73])
+let ambiguousSpeakers = MicrophoneDevice(id: 73, uid: "built-in-output", name: "Speakers", transport: kAudioDeviceTransportTypeBuiltIn, hasInput: false, hasOutput: true, related: [80, 81])
+precondition(chooseMic("automatic", [builtIn, secondRelatedInput, ambiguousSpeakers], 73) == nil, "ambiguous related device matches chose an input")
+precondition(chooseMic("monitor", devices, 128)?.id == 134, "output-only saved UID bypassed input eligibility")
 print("microphone policy ok")
 """
         )
@@ -162,7 +206,21 @@ print("microphone policy ok")
         self.assertIn("AVCaptureDevice(uniqueID: $0.uid)", start)   # opens only the chosen mic
         self.assertNotIn("AVAudioEngine()", source)   # its input node opens the default (Bluetooth) mic first
         self.assertIn("cfg.microphoneCaptureDeviceID = microphoneID", source)
-        self.assertIn("microphoneID: demo ? nil : listenMic()?.uid", source)
+        self.assertIn("let microphoneID = demo ? nil : listenMic()?.uid", source)
+        self.assertIn("guard demo || microphoneID != nil else", source)
+        self.assertIn("microphoneID: microphoneID", source)
+
+    def test_automatic_microphone_reads_media_output_and_inventory_capabilities(self):
+        source = (ROOT / "Atticus.swift").read_text()
+        selection = source[source.index("struct MicrophoneDevice"):source.index("// Opt-in, text-free timing")]
+        self.assertIn("kAudioHardwarePropertyDefaultOutputDevice", selection)
+        self.assertNotIn("kAudioHardwarePropertyDefaultInputDevice", selection)
+        self.assertNotIn("kAudioHardwarePropertyDefaultSystemOutputDevice", selection)
+        self.assertIn("kAudioDevicePropertyRelatedDevices", selection)
+        self.assertIn("kAudioDevicePropertyModelUID", selection)
+        self.assertIn("kAudioObjectPropertyScopeInput", selection)
+        self.assertIn("kAudioObjectPropertyScopeOutput", selection)
+        self.assertIn("audioDevices()", selection.split("func listenMic()", 1)[1])
 
     def test_quiet_audio_restores_release_and_cancel(self):
         source = (ROOT / "Atticus.swift").read_text()

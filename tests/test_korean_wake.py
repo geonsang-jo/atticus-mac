@@ -286,7 +286,7 @@ print(download.timeout(at: 2701) != nil)
 enum Prefs {
     static var enabled = true
     static func set(_ k: String, _ v: Bool) { enabled = v }
-    static func str(_ key: String) -> String { key == "wakeWordName" ? "헤이 아티" : "ko-KR" }
+    static func str(_ key: String) -> String { key == "microphone" ? "automatic" : key == "wakeWordName" ? "헤이 아티" : "ko-KR" }
     static func bool(_ key: String) -> Bool { key == "wakeWord" && enabled }
 }
 enum Access { case authorized, denied }
@@ -298,9 +298,9 @@ final class AVCaptureDevice {
     static func authorizationStatus(for: Media) -> Access { granted ? .authorized : .denied }
     static func `default`(for: Media) -> AVCaptureDevice? { AVCaptureDevice(uniqueID:"fixture") }
 }
-var selectedID = "fixture"
-struct Device { let uid = selectedID }
-func listenMic() -> Device? { Device() }
+var selectedID: String? = "fixture"
+struct Device { let uid: String }
+func listenMic() -> Device? { selectedID.map { Device(uid: $0) } }
 class Mic { func stop() {} }
 struct SFSpeechRecognizer {
     static func authorizationStatus() -> Access { granted ? .authorized : .denied }
@@ -321,7 +321,7 @@ final class WakeSpeech {
         DispatchQueue.main.async(execute:ready)
     }
 }
-class Flag { var isRunning = false, isPlaying = false }
+class Flag { var isRunning = false, isPlaying = false; var deviceUID: String? }
 struct Meeting { var running = false }
 var meeting = Meeting()
 struct Onboarding {
@@ -339,8 +339,10 @@ final class App {
     var releasePending = false, voicePermissionPending = false, retryOffer = false, askFile = ""
     var panel = Panel(), engine = Flag(), voice: Flag?, drawing = Drawing(), cueSound: Flag?, cueEnds = Date.distantPast
     var clickTalk = false, captures = 0, cancelled = 0, pinned = false, voicePermissionID = 0
+    var text = ""
     var voicePermissionAction: (() -> Void)?
     func js(_ name: String, _ value: String?) {}
+    func hide(after: Double) {}
     func missingVoicePermission(_ need: String, retry: @escaping () -> Void) { voicePermissionAction = retry; voicePermissionPending = true }
     func start(dictate: Bool, quiet: Bool) { captures += 1; engine.isRunning = true }
     func hush() { busy = false; retryOffer = false; cancelled += 1 }
@@ -374,6 +376,9 @@ if let old = WakeSpeech.callbacks.first {
     let previous = WakeSpeech.callbacks.last
     app.wakeTick(); previous?(matched, nil); cycle()
     print("device", app.wakeDevice, app.captures)
+    selectedID = nil; app.wakeTick()
+    print("output-only", app.wakeSpeech == nil, app.wakeStatus.contains("출력 기기에 연결된 마이크"), app.captures)
+    selectedID = "usb-mic"; app.wakeRetry = .distantPast; app.wakeTick()
     let failed = WakeSpeech.callbacks.last
     failed?(nil, NSError(domain:"fixture", code:1)); cycle()
     failed?(matched, nil); cycle()
@@ -392,7 +397,7 @@ if let old = WakeSpeech.callbacks.first {
 """
         self.assertEqual(swift_output(self, harness), ["armed 1 cancelled 0", "ambient 0 0",
                          "wake 1 1 false", "rearmed 2 1", "speaking true 1", "sleep true 1", "resumed true true",
-                         "screen-locked true 1", "device usb-mic 1", "failed true true 1", "recovered true",
+                         "screen-locked true 1", "device usb-mic 1", "output-only true true 1", "failed true true 1", "recovered true",
                          "denied true true", "later-grant true false", "preparation-timeout true true true true 1"])
 
 

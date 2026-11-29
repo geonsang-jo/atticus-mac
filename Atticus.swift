@@ -280,22 +280,50 @@ func audioString(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> St
 
 struct MicrophoneDevice {
     let id: AudioDeviceID, uid: String, name: String, transport: UInt32
+    let hasInput: Bool, hasOutput: Bool, related: Set<AudioDeviceID>, modelUID: String
+    init(id: AudioDeviceID, uid: String, name: String, transport: UInt32,
+         hasInput: Bool = true, hasOutput: Bool = false, related: Set<AudioDeviceID> = [], modelUID: String = "") {
+        self.id = id; self.uid = uid; self.name = name; self.transport = transport
+        self.hasInput = hasInput; self.hasOutput = hasOutput; self.related = related; self.modelUID = modelUID
+    }
 }
-func microphones() -> [MicrophoneDevice] {
+func audioDeviceHasStreams(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> Bool {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: scope, mElement: kAudioObjectPropertyElementMain), size: UInt32 = 0
+    return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr && size > 0
+}
+func audioDevices() -> [MicrophoneDevice] {
     audioProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices, AudioDeviceID(0)).compactMap { id in
-        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain), size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size) == noErr, size > 0,
+        let input = audioDeviceHasStreams(id, kAudioObjectPropertyScopeInput), output = audioDeviceHasStreams(id, kAudioObjectPropertyScopeOutput)
+        guard input || output,
               let uid = audioString(id, kAudioDevicePropertyDeviceUID), let name = audioString(id, kAudioObjectPropertyName) else { return nil }
-        return MicrophoneDevice(id: id, uid: uid, name: name, transport: audioProp(id, kAudioDevicePropertyTransportType, UInt32(0)).first ?? 0)
+        return MicrophoneDevice(id: id, uid: uid, name: name, transport: audioProp(id, kAudioDevicePropertyTransportType, UInt32(0)).first ?? 0,
+                                hasInput: input, hasOutput: output,
+                                related: Set(audioProp(id, kAudioDevicePropertyRelatedDevices, AudioDeviceID(0))),
+                                modelUID: audioString(id, kAudioDevicePropertyModelUID) ?? "")
     }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 }
-func chooseMic(_ preferred: String, _ devices: [MicrophoneDevice], _ defaultID: AudioDeviceID) -> MicrophoneDevice? {
-    if preferred != "automatic", let picked = devices.first(where: { $0.uid == preferred }) { return picked }
-    return devices.first(where: { $0.id == defaultID }) ?? devices.first
+func microphones() -> [MicrophoneDevice] { audioDevices().filter(\.hasInput) }
+func chooseMic(_ preferred: String, _ devices: [MicrophoneDevice], _ outputID: AudioDeviceID) -> MicrophoneDevice? {
+    let inputs = devices.filter(\.hasInput)
+    if preferred != "automatic", let picked = inputs.first(where: { $0.uid == preferred }) { return picked }
+    guard let output = devices.first(where: { $0.id == outputID && $0.hasOutput }) else { return nil }
+    if let sameID = inputs.first(where: { $0.id == output.id }) { return sameID }
+    let sameUID = inputs.filter { !$0.uid.isEmpty && $0.uid == output.uid }
+    if !sameUID.isEmpty { return sameUID.count == 1 ? sameUID[0] : nil }
+    let related = inputs.filter { output.related.contains($0.id) && $0.related.contains(output.id) }
+    if !related.isEmpty { return related.count == 1 ? related[0] : nil }
+    guard [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(output.transport),
+          !output.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          !output.modelUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    let group = devices.filter { $0.name == output.name && $0.modelUID == output.modelUID && $0.transport == output.transport }
+    let matchingInputs = group.filter(\.hasInput), matchingOutputs = group.filter(\.hasOutput)
+    return matchingInputs.count == 1 && matchingOutputs.count == 1 ? matchingInputs[0] : nil
+}
+func systemOutputDeviceID() -> AudioDeviceID {
+    audioProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID(0)).first ?? 0
 }
 func listenMic() -> MicrophoneDevice? {
-    let sys = AudioObjectID(kAudioObjectSystemObject)
-    return chooseMic(Prefs.str("microphone"), microphones(), audioProp(sys, kAudioHardwarePropertyDefaultInputDevice, AudioDeviceID(0)).first ?? 0)
+    chooseMic(Prefs.str("microphone"), audioDevices(), systemOutputDeviceID())
 }
 // Opt-in, text-free timing; never write the user's settings or transcript log.
 final class SpeechTrace: @unchecked Sendable {
@@ -317,9 +345,10 @@ final class Mic: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private static let sessionQueue = DispatchQueue(label: "atticus.mic.session")   // serialize device release before another Mic opens it
     private var generation = 0
     private(set) var isRunning = false
+    private(set) var deviceUID: String?   // retain the last route while its final transcript is pending
     func start(_ device: AVCaptureDevice, sampleRate: Double, _ onBuffer: @escaping (AVAudioPCMBuffer) -> Void, trace: SpeechTrace? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
         stop()
-        isRunning = true; let g = generation
+        isRunning = true; deviceUID = device.uniqueID; let g = generation
         Self.sessionQueue.async { [self] in
             let result: Result<Void, Error>
             do {
@@ -3208,10 +3237,24 @@ final class App: NSObject, WKScriptMessageHandler {
         if Date().timeIntervalSince(wakeBegan) > 10 { wakeBackoff = 1 }
         stopWake(); wakeStatus = reason; wakeRetry = Date().addingTimeInterval(wakeBackoff); wakeBackoff = min(30, wakeBackoff * 2)
     }
+    func recordingRouteIsCurrent() -> Bool {
+        guard (engine.isRunning || releasePending),
+              let previous = engine.deviceUID else { return true }
+        let current = listenMic().flatMap { AVCaptureDevice(uniqueID: $0.uid) }?.uniqueID
+        guard current != previous else { return true }
+        hush(); text = ""
+        wakeBackoff = 1; wakeRetry = .distantPast
+        let message = current == nil
+            ? "출력 기기에 연결된 마이크를 확인할 수 없습니다. 설정에서 마이크를 직접 선택해 주세요."
+            : "마이크 연결이 바뀌어 듣기를 취소했습니다. 새 마이크로 다시 호출해 주세요."
+        wakeStatus = message; js("msg", message); hide(after: 6)
+        return false
+    }
     func clickMicrophone(quiet: Bool = false) {
         clickTalk = true; start(dictate: false, quiet: quiet); if !engine.isRunning { clickTalk = false }
     }
     func wakeTick() {
+        guard recordingRouteIsCurrent() else { return }
         if let notice = wakePermissionNoticeID, notice != voicePermissionID || !Prefs.bool("wakeWord") ||
             (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && SFSpeechRecognizer.authorizationStatus() == .authorized) {
             wakePermissionNoticeID = nil
@@ -3224,7 +3267,7 @@ final class App: NSObject, WKScriptMessageHandler {
             wakeStatus = blocker
             return
         }
-        let device = listenMic().flatMap { AVCaptureDevice(uniqueID: $0.uid) } ?? AVCaptureDevice.default(for: .audio)
+        let device = listenMic().flatMap { AVCaptureDevice(uniqueID: $0.uid) }
         if let session = wakeSpeech {
             if let reason = session.stallReason() { wakeFailed(reason); return }
             if let status = session.startupStatus { wakeStatus = status }
@@ -3232,7 +3275,12 @@ final class App: NSObject, WKScriptMessageHandler {
             stopWake(); wakeStatus = "호출어 인식 다시 연결 중"; wakeBackoff = 1; wakeRetry = .distantPast
         }
         guard Date() >= wakeRetry else { return }   // waiting out a backoff must not push the retry later
-        guard let device else { wakeStatus = "마이크 연결 필요"; wakeRetry = Date().addingTimeInterval(2); return }
+        guard let device else {
+            wakeStatus = Prefs.str("microphone") == "automatic"
+                ? "출력 기기에 연결된 마이크를 확인할 수 없습니다. 설정에서 마이크를 직접 선택해 주세요."
+                : "선택한 마이크를 연결하거나 설정에서 다른 마이크를 선택해 주세요."
+            wakeRetry = Date().addingTimeInterval(2); return
+        }
         let locale = Locale(identifier: Prefs.str("wakeLanguage"))
         let session = WakeSpeech(), phrase = Self.wakeName
         wakeSpeech = session; wakeID += 1; let id = wakeID
@@ -3245,6 +3293,9 @@ final class App: NSObject, WKScriptMessageHandler {
             guard let self, wakeID == id else { return }
             if let blocker = wakeBlocker { stopWake(); wakeStatus = blocker; return }
             guard Self.hasWakeWord(words, word: phrase) else { return }
+            guard listenMic().flatMap({ AVCaptureDevice(uniqueID: $0.uid) })?.uniqueID == wakeDevice else {
+                stopWake(); wakeStatus = "출력 기기의 마이크를 다시 확인 중"; wakeRetry = .distantPast; return
+            }
             NSLog("Wake word: matched %@", locale.identifier)
             wakeBackoff = 1; stopWake()
             if busy || retryOffer || drawing.active {
@@ -4620,8 +4671,12 @@ final class App: NSObject, WKScriptMessageHandler {
             if replying { stopOfferInput() } else { hush() }; js("msg", "Whisper isn’t set up yet. Open Settings → Voice & Sound to download a model."); hide(after: 6)
             Atticus.settings.open(tab: "voice"); return
         }
-        guard let device = listenMic().flatMap({ AVCaptureDevice(uniqueID: $0.uid) }) ?? AVCaptureDevice.default(for: .audio) else {
-            if replying { stopOfferInput() } else { hush() }; js("msg", "No microphone is available. Connect one and try again."); hide(after: 6); return
+        guard let device = listenMic().flatMap({ AVCaptureDevice(uniqueID: $0.uid) }) else {
+            if replying { stopOfferInput() } else { hush() }
+            js("msg", Prefs.str("microphone") == "automatic"
+                ? "출력 기기에 연결된 마이크를 확인할 수 없습니다. 설정에서 마이크를 직접 선택해 주세요."
+                : "No microphone is available. Connect one and try again.")
+            hide(after: 6); return
         }
         if !quiet && !dictate && !replying && !clickTalk && Prefs.bool("typeRight") {   // Type right away: keys go to the box's field; the first one typed ends listening
             keysHeld = keysHeld || !panel.isKeyWindow   // keys the user gave the box by clicking in stay with it
@@ -4670,10 +4725,12 @@ final class App: NSObject, WKScriptMessageHandler {
         engine.start(device, sampleRate: want.sampleRate, onBuffer, trace: trace) { [weak self] result in
             guard let self, listenID == listeningID else { return }
             if case .failure(let error) = result { telemetry(["error", "native", "mic_start"]); if replying { stopOfferInput() } else { hush() }; js("msg", "Mic error: \(error.localizedDescription)"); hide(after: 3); return }
+            guard recordingRouteIsCurrent() else { wakeTick(); return }
             if !quiet { cue("soundStart") }
             began = Date()   // measure the limit from when the mic is ready
             Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] t in
                 guard let self, listenID == listeningID, engine.isRunning, !whisperReleasing else { return t.invalidate() }
+                guard recordingRouteIsCurrent() else { t.invalidate(); wakeTick(); return }
                 sampleTalkPointer()
                 let f = (dictating ? dictateHotkey() : hotkey()).flags, held = Date().timeIntervalSince(began)
                 if clickTalk && text.isEmpty && held > 8 { t.invalidate(); if quietFollowUp { hush(); fadeIdleHandsFree(); return }; if offerText != nil { stopOfferInput(); return }; hush(); js("stopped", ""); return hide(after: 3) }   // nothing said: stop the mic quietly
@@ -4840,6 +4897,7 @@ final class App: NSObject, WKScriptMessageHandler {
         let g = stops
         let once: (Bool) -> Void = { [weak self] confirmed in
             guard let self, g == stops else { return }
+            guard recordingRouteIsCurrent() else { wakeTick(); return }
             js("tail", false)
             releasePending = false
             stops += 1; listenID += 1; pause?.cancel()
@@ -7617,8 +7675,13 @@ final class MeetingAudio: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((Error) -> Void)?, onLevel: ((Float) -> Void)?
     var levelAt = Date.distantPast, level: Float = 0, micLevel: Float = 0
     var samples = 0, peak: Float = 0
+    private(set) var microphoneID: String?
     let queue = DispatchQueue(label: "meeting.audio")
     func start(_ format: AVAudioFormat?, _ feed: AsyncStream<AnalyzerInput>.Continuation?, _ micFeed: AsyncStream<AnalyzerInput>.Continuation?, microphoneID: String? = nil) async throws {
+        guard micFeed == nil || microphoneID?.isEmpty == false else {
+            throw NSError(domain: "Meeting", code: 2, userInfo: [NSLocalizedDescriptionKey: "출력 기기에 연결된 마이크를 확인할 수 없습니다. 설정에서 마이크를 직접 선택해 주세요."])
+        }
+        self.microphoneID = micFeed == nil ? nil : microphoneID
         self.format = format; self.feed = feed; self.micFeed = micFeed
         let all = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = all.displays.first else { throw NSError(domain: "Meeting", code: 1) }
@@ -8071,23 +8134,36 @@ final class MeetingCopilot: NSObject, WKScriptMessageHandler {
                 } }
                 capture.onError = { [weak self] _ in DispatchQueue.main.async { if self?.generation == g && self?.running == true { self?.stop(); self?.js("error", "Audio stopped") } } }
                 await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in app.wakeMic.stop { done.resume() } }
-                try await capture.start(format, feed, demo ? nil : micFeed, microphoneID: demo ? nil : listenMic()?.uid)
+                guard running, generation == g, !Task.isCancelled else { return }
+                let microphoneID = demo ? nil : listenMic()?.uid
+                guard demo || microphoneID != nil else {
+                    stop(paused: true); js("error", "출력 기기에 연결된 마이크를 확인할 수 없습니다. 설정에서 마이크를 선택한 뒤 회의 녹음을 재개해 주세요."); return
+                }
+                try await capture.start(format, feed, demo ? nil : micFeed, microphoneID: microphoneID)
                 if !running || generation != g || Task.isCancelled { await capture.stop(); return }
+                guard microphoneRouteIsCurrent() else { return }
                 Prefs.set("meetingPrep", "")
                 js("capturing")
                 if demo { playDemo() }
             } catch { if running && generation == g { stop(); js("error", "Allow Screen Recording in Settings") } }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else { return }; let seconds = Int(Date().timeIntervalSince(began)); js("clock", seconds)
+            guard let self, microphoneRouteIsCurrent() else { return }; let seconds = Int(Date().timeIntervalSince(began)); js("clock", seconds)
             if seconds % 2 == 0 {
                 saveEvents([["kind": "partial", "seconds": seconds, "at": Date().timeIntervalSince1970, "them": pending + " " + partial, "you": micPending + " " + micPartial],
                             ["kind": "checkpoint", "duration": seconds]])
             }
         }
     }
+    func microphoneRouteIsCurrent() -> Bool {
+        guard running, !demo,
+              let previous = audio?.microphoneID, listenMic()?.uid != previous else { return true }
+        stop(paused: true)
+        js("error", "마이크 연결이 바뀌어 회의 녹음을 일시 중지했습니다. 마이크를 확인한 뒤 재개해 주세요.")
+        return false
+    }
     func speech(_ piece: String, final: Bool, mic: Bool = false) {
-        guard running else { return }
+        guard running, microphoneRouteIsCurrent() else { return }
         if mic && voice {
             if final { voiceText += " " + piece; voicePartial = "" } else { voicePartial = piece }
             return js("heard", (voiceText + " " + voicePartial).trimmingCharacters(in: .whitespaces))
