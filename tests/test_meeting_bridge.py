@@ -49,7 +49,10 @@ print("pending")
         # Keep the actual start guards and state transition; replace hardware work with no-op capture.
         begin = classes.index('        let g = generation', classes.index('    func start(_ context: String)'))
         end = classes.index('    func speech(', begin)
-        classes = classes[:begin] + '        Prefs.set("meetingPrep", "")\n    }\n' + classes[end:]
+        # Capture and its route checker are removed together. Keep speech's
+        # hardware guard inert here; test_mic_route_lifecycle covers real routing.
+        classes = classes[:begin] + ('        Prefs.set("meetingPrep", "")\n    }\n'
+                                    '    func microphoneRouteIsCurrent() -> Bool { true }\n') + classes[end:]
         # The guest's own Calendar permission must not decide the flow: denied posts allowCalendar (System Settings), unasked prompts.
         classes = classes.replace('EKEventStore.authorizationStatus(for: .event)', 'fixtureCalendar').replace('EKEventStore.authorizationStatus(for:.event)', 'fixtureCalendar')
         prefs = source[source.index('enum Prefs'):source.index('// Read-aloud uses')] + source[source.index('func callJS('):source.index('func currentRequestScreen(')] + 'func telemetry(_ args: [String]) {}\n'

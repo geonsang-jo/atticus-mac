@@ -111,7 +111,7 @@ final class AVAudioPCMBuffer {}
 let AVFormatIDKey = "format", AVSampleRateKey = "rate", AVNumberOfChannelsKey = "channels"
 let AVLinearPCMBitDepthKey = "bits", AVLinearPCMIsFloatKey = "float", AVLinearPCMIsNonInterleaved = "interleaved"
 let kAudioFormatLinearPCM = 1
-final class AVCaptureDevice { var localizedName = "Fake"; var fail = false }
+final class AVCaptureDevice { let uniqueID = "fake-microphone"; var localizedName = "Fake"; var fail = false }
 final class AVCaptureDeviceInput {
  init(device: AVCaptureDevice) throws { precondition(!Thread.isMainThread); if device.fail { throw CocoaError(.fileReadUnknown) } }
 }
