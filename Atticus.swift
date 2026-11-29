@@ -291,9 +291,7 @@ func microphones() -> [MicrophoneDevice] {
 }
 func chooseMic(_ preferred: String, _ devices: [MicrophoneDevice], _ defaultID: AudioDeviceID) -> MicrophoneDevice? {
     if preferred != "automatic", let picked = devices.first(where: { $0.uid == preferred }) { return picked }
-    guard let standard = devices.first(where: { $0.id == defaultID }) else { return devices.first }
-    let bluetooth = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(standard.transport)
-    return bluetooth ? devices.first(where: { $0.transport == kAudioDeviceTransportTypeBuiltIn }) ?? standard : standard
+    return devices.first(where: { $0.id == defaultID }) ?? devices.first
 }
 func listenMic() -> MicrophoneDevice? {
     let sys = AudioObjectID(kAudioObjectSystemObject)
@@ -3189,7 +3187,12 @@ final class App: NSObject, WKScriptMessageHandler {
         let korean = terms.allSatisfy { term in term.unicodeScalars.allSatisfy { (0xAC00...0xD7A3).contains($0.value) } }
         let phrase: String
         if korean {
-            phrase = terms.flatMap { $0 }.map(String.init).joined(separator: #"[\s,，]*"#)
+            let spelling = terms.joined()
+            // Korean on-device speech also spells this specific name 에티커스.
+            let atticus = spelling == "헤이애티커스" || spelling == "헤이에티커스"
+            phrase = spelling.enumerated().map { index, letter in
+                atticus && index == 2 ? "[애에]" : String(letter)
+            }.joined(separator: #"[\s,，]*"#)
         } else {
             phrase = terms.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: #"\s+"#)
         }
@@ -3234,6 +3237,7 @@ final class App: NSObject, WKScriptMessageHandler {
         let session = WakeSpeech(), phrase = Self.wakeName
         wakeSpeech = session; wakeID += 1; let id = wakeID
         wakeBegan = Date(); wakeDevice = device.uniqueID; wakeStatus = "온디바이스 호출어 모델 준비 중"
+        NSLog("Wake input: %@", device.localizedName)
         session.start(wakeMic, device: device, locale: locale, phrase: phrase, ready: { [weak self] in
             guard let self, wakeID == id else { return }
             wakeStatus = "호출어 대기 중 · " + phrase

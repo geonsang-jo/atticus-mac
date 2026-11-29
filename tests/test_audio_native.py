@@ -128,7 +128,7 @@ precondition(preferredReadAloudVoice([], voices: voices, names: [], selected: ""
 print("saved voice and fallback ok")
 """)
 
-    def test_device_choice_falls_back_without_opening_bluetooth(self):
+    def test_device_choice_follows_system_default_and_preserves_explicit_uid(self):
         source = (ROOT / "Atticus.swift").read_text()
         policy = source[source.index("struct MicrophoneDevice"):source.index("func listenMic()")]
         run_swift(self, 
@@ -142,12 +142,19 @@ func audioString(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> St
 let builtIn = MicrophoneDevice(id: 1, uid: "built-in", name: "MacBook Microphone", transport: kAudioDeviceTransportTypeBuiltIn)
 let bluetooth = MicrophoneDevice(id: 2, uid: "bluetooth", name: "Headphones", transport: kAudioDeviceTransportTypeBluetooth)
 let usb = MicrophoneDevice(id: 3, uid: "usb", name: "Studio Mic", transport: kAudioDeviceTransportTypeUSB)
-let devices = [builtIn, bluetooth, usb]
+let bluetoothLE = MicrophoneDevice(id: 4, uid: "bluetooth-le", name: "Wireless Mic", transport: kAudioDeviceTransportTypeBluetoothLE)
+let devices = [builtIn, bluetooth, usb, bluetoothLE]
 precondition(chooseMic("usb", devices, 2)?.id == 3, "remembered UID was ignored")
-precondition(chooseMic("gone", devices, 2)?.id == 1, "missing choice did not use Automatic")
-precondition(chooseMic("automatic", devices, 2)?.id == 1, "Automatic selected the Bluetooth input")
-precondition(chooseMic("automatic", devices, 3)?.id == 3, "Automatic ignored a non-Bluetooth default")
+precondition(chooseMic("built-in", devices, 2)?.id == 1, "explicit built-in input was replaced by the default")
+precondition(chooseMic("bluetooth", devices, 1)?.id == 2, "explicit Bluetooth input was replaced by the default")
+precondition(chooseMic("gone", devices, 2)?.id == 2, "missing choice did not fall back to the system default")
+precondition(chooseMic("automatic", devices, 2)?.id == 2, "Automatic silently replaced the Bluetooth default")
+precondition(chooseMic("automatic", devices, 4)?.id == 4, "Automatic silently replaced the Bluetooth LE default")
+precondition(chooseMic("automatic", devices, 3)?.id == 3, "Automatic ignored the USB default")
+precondition(chooseMic("automatic", devices, 1)?.id == 1, "Automatic ignored the built-in default")
 precondition(chooseMic("automatic", [bluetooth], 2)?.id == 2, "Automatic lost the only available input")
+precondition(chooseMic("automatic", [usb, builtIn], 999)?.id == 3, "missing default did not use the first available input")
+precondition(chooseMic("automatic", [], 2) == nil, "Automatic invented an unavailable input")
 print("microphone policy ok")
 """
         )
