@@ -14,6 +14,78 @@ class CohereNative(unittest.TestCase):
     def setUp(self):
         self.source = (ROOT / "Atticus.swift").read_text()
 
+    def test_private_live_diagnostics_expire_and_overwrite_one_snapshot(self):
+        self.assertTrue("final class WakeDiagnostics" in self.source, "bounded wake diagnostics are missing")
+        diagnostic = self.source.split("final class WakeDiagnostics", 1)[1].split("final class CohereWake", 1)[0]
+        native = 'import Foundation\nfinal class WakeDiagnostics' + diagnostic + '''
+let folder=URL(fileURLWithPath:NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+defer { try? FileManager.default.removeItem(at:folder) }
+let debug=WakeDiagnostics(directory:folder)
+debug.record("disabled",audioStartedAt:999,now:1000); debug.write(["pcmFrames":1],now:1000)
+let output=folder.appendingPathComponent("wake-debug.json"), flag=folder.appendingPathComponent("wake-debug-until")
+precondition(!FileManager.default.fileExists(atPath:output.path))
+try "1003".write(to:flag,atomically:true,encoding:.utf8)
+try FileManager.default.setAttributes([.posixPermissions:0o600,.modificationDate:Date(timeIntervalSince1970:1000)],ofItemAtPath:flag.path)
+debug.record("pre-opt-in secret",audioStartedAt:999,now:1000)
+debug.write(["pcmFrames":640,"latestRMS":Double.nan],now:1000)
+var result=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition(result["lastText"] is NSNull,"recorded audio from before activation")
+debug.record(String(repeating:"가",count:500),audioStartedAt:1000,now:1000.1)
+debug.write(["pcmFrames":1280,"latestRMS":Double.nan],now:1001.1)
+result=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition((result["lastText"] as? String)?.count==300 && result["latestRMS"] is NSNull)
+debug.write(["pcmFrames":2560],now:1001.2)
+result=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition(result["pcmFrames"] as? Int==1280,"debug exceeded 1Hz")
+debug.record("last call",audioStartedAt:1001,now:1002.2); debug.write(["pcmFrames":1920],now:1002.2)
+try "1005".write(to:flag,atomically:true,encoding:.utf8)
+try FileManager.default.setAttributes([.posixPermissions:0o600,.modificationDate:Date(timeIntervalSince1970:1002.4)],ofItemAtPath:flag.path)
+debug.record("old in-flight secret",audioStartedAt:1001,now:1002.5);debug.write(["pcmFrames":3200],now:1003.3)
+result=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition(result["lastText"] is NSNull,"renewed activation accepted an old in-flight result")
+debug.record("new activation",audioStartedAt:1002.4,now:1003.4);debug.write(["pcmFrames":3840],now:1004.4)
+result=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition(result["lastText"] as? String=="new activation")
+let before=try Data(contentsOf:output)
+debug.record("expired secret",audioStartedAt:1004.5,now:1005); debug.write(["pcmFrames":9999],now:1005)
+let after=try Data(contentsOf:output);precondition(after==before,"expired debug wrote a snapshot")
+let attrs=try FileManager.default.attributesOfItem(atPath:output.path)
+precondition((attrs[.posixPermissions] as! NSNumber).intValue==0o600)
+try "1400".write(to:flag,atomically:true,encoding:.utf8)
+try FileManager.default.setAttributes([.posixPermissions:0o600,.modificationDate:Date(timeIntervalSince1970:1006)],ofItemAtPath:flag.path)
+precondition(!debug.isActive(now:1006),"accepted a flag over 300 seconds")
+let files=try FileManager.default.contentsOfDirectory(atPath:folder.path).sorted()
+precondition(files==["wake-debug-until","wake-debug.json"])
+print("private bounded diagnostic checked")
+'''
+        self.assertIn("private bounded diagnostic checked", run_swift(self, native))
+
+    def test_wake_timer_runs_in_event_tracking_and_pcm_metrics_cover_gate(self):
+        wake = self.source.split("final class CohereWake {", 1)[1].split("// MARK: end Cohere", 1)[0]
+        self.assertIn("RunLoop.main.add(timer, forMode: .common)", wake)
+        pcm = self.source.split("final class CoherePCM", 1)[1].split("final class WakeDiagnostics", 1)[0]
+        native = 'import Foundation\nimport CoreFoundation\nimport AVFAudio\nfinal class CoherePCM' + pcm + '''
+let mode=RunLoop.Mode("NSEventTrackingRunLoopMode")
+CFRunLoopAddCommonMode(CFRunLoopGetMain(),CFRunLoopMode(rawValue:mode.rawValue as CFString))
+var ordinary=0, common=0
+let a=Timer(timeInterval:0.01,repeats:true){_ in ordinary += 1}
+let b=Timer(timeInterval:0.01,repeats:true){_ in common += 1}
+RunLoop.main.add(a,forMode:.default); RunLoop.main.add(b,forMode:.common)
+let end=Date().addingTimeInterval(0.08)
+while Date()<end { RunLoop.main.run(mode:mode,before:end) }
+a.invalidate();b.invalidate();precondition(ordinary==0 && common>0)
+let audio=CoherePCM(capacity:64000,threshold:0.0015)
+audio.append(Array(repeating:0,count:640),now:1)
+var stats=audio.diagnostics(now:1)
+precondition(stats["pcmBuffers"] as? Int==1 && stats["pcmFrames"] as? Int==640 && stats["gateBuffers"] as? Int==0)
+audio.append(Array(repeating:0.02,count:1600),now:2);stats=audio.diagnostics(now:2.5)
+precondition(stats["gateBuffers"] as? Int==1 && stats["lastVoiceAge"] as? Double==0.5)
+precondition(abs((stats["latestRMS"] as! Double)-0.02)<0.00001)
+print("common-mode timer and gate metrics checked")
+'''
+        self.assertIn("common-mode timer and gate metrics checked", run_swift(self, native))
+
     def test_selected_engine_replaces_wake_and_foreground_without_apple_fallback(self):
         self.assertIn("final class CohereWorker", self.source)
         wake = self.source.split("final class WakeSpeech", 1)[1].split("final class App:", 1)[0]
@@ -163,7 +235,7 @@ print("delayed reply commit guards checked")
         self.assertTrue((audio / "01.wav").is_file())
         native = '''import Foundation
 import AVFAudio
-struct AVCaptureDevice {}
+struct AVCaptureDevice { let localizedName="File-backed PCM" }
 final class Mic {
     var running=true
     func stop() { running=false }

@@ -781,8 +781,10 @@ final class CoherePCM: @unchecked Sendable {
     private var samples: [Float] = [], converter: AVAudioConverter?
     private var lastVoice: TimeInterval?, lastBuffer: TimeInterval?, voiced = 0
     private var acceptAfter = -Double.infinity
+    private var buffers = 0, frames = 0, gateBuffers = 0
+    private var latestRMS = 0.0, maxRMS = 0.0
     init(capacity: Int, threshold: Float = 0.004) { self.capacity = capacity; self.threshold = threshold }
-    func reset() { lock.withLock { samples = []; lastVoice = nil; lastBuffer = nil; voiced = 0; converter = nil; acceptAfter = -Double.infinity } }
+    func reset() { lock.withLock { samples = []; lastVoice = nil; lastBuffer = nil; voiced = 0; converter = nil; acceptAfter = -Double.infinity; buffers = 0; frames = 0; gateBuffers = 0; latestRMS = 0; maxRMS = 0 } }
     func ignoreBefore(_ time: TimeInterval) { lock.withLock { acceptAfter = time; samples = []; lastVoice = nil; voiced = 0 } }
     func append(_ buffer: AVAudioPCMBuffer) {
         let target = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
@@ -804,11 +806,12 @@ final class CoherePCM: @unchecked Sendable {
     func append(_ values: [Float], now: TimeInterval = ProcessInfo.processInfo.systemUptime) { lock.withLock { add(values, now: now) } }
     private func add(_ values: [Float], now: TimeInterval) {
         guard !values.isEmpty else { return }
-        lastBuffer = now
+        lastBuffer = now; buffers += 1; frames += values.count
         guard now >= acceptAfter else { return }
         samples.append(contentsOf: values); if samples.count > capacity { samples.removeFirst(samples.count - capacity) }
         let power = values.reduce(Float(0)) { $0 + $1 * $1 } / Float(values.count)
-        if power >= threshold * threshold { lastVoice = now; voiced += values.count }
+        latestRMS = power.isFinite ? sqrt(Double(power)) : 0; maxRMS = max(maxRMS, latestRMS)
+        if power >= threshold * threshold { lastVoice = now; voiced += values.count; gateBuffers += 1 }
     }
     var hasVoice: Bool { lock.withLock { voiced >= 1600 } }
     var lastBufferTime: TimeInterval? { lock.withLock { lastBuffer } }
@@ -822,12 +825,66 @@ final class CoherePCM: @unchecked Sendable {
     func shouldEndUtterance(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         lock.withLock { voiced >= 1600 && lastVoice.map { now - $0 >= 0.8 } == true }
     }
+    func diagnostics(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [String: Any] {
+        lock.withLock { ["pcmBuffers": buffers, "pcmFrames": frames, "latestRMS": latestRMS, "maxRMS": maxRMS,
+                        "gateBuffers": gateBuffers, "lastVoiceAge": lastVoice.map { max(0, now - $0) } as Any? ?? NSNull()] }
+    }
+}
+
+// Explicit temporary diagnosis only: one private snapshot, never audio or transcript history.
+final class WakeDiagnostics {
+    private let directory: URL
+    private var until = 0.0, activation = Double.infinity, lastWrite = -Double.infinity, lastText: String?, lastTextAt: Double?
+    init(directory: URL? = nil) {
+        let root = ProcessInfo.processInfo.environment["ATTICUS_DIR"] ?? NSString(string: "~/.config/atticus").expandingTildeInPath
+        self.directory = directory ?? URL(fileURLWithPath: root).appendingPathComponent("assistant")
+    }
+    func isActive(now: Double = Date().timeIntervalSince1970) -> Bool {
+        let fm = FileManager.default, flag = directory.appendingPathComponent("wake-debug-until")
+        func privateOwned(_ path: String, type: FileAttributeType, mode: Int) -> [FileAttributeKey: Any]? {
+            guard let a = try? fm.attributesOfItem(atPath: path), a[.type] as? FileAttributeType == type,
+                  (a[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+                  (a[.posixPermissions] as? NSNumber)?.intValue == mode else { return nil }
+            return a
+        }
+        if privateOwned(directory.path, type: .typeDirectory, mode: 0o700) != nil,
+           let a = privateOwned(flag.path, type: .typeRegular, mode: 0o600), let modified = a[.modificationDate] as? Date,
+           now - modified.timeIntervalSince1970 >= -1, now - modified.timeIntervalSince1970 <= 300,
+           let text = try? String(contentsOf: flag, encoding: .utf8), let expiry = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+           expiry.isFinite, expiry > now, expiry - now <= 300 {
+            if activation != modified.timeIntervalSince1970 { lastText = nil; lastTextAt = nil; activation = modified.timeIntervalSince1970 }
+            until = expiry; return true
+        }
+        until = 0; activation = .infinity; lastText = nil; lastTextAt = nil; return false
+    }
+    func record(_ text: String, audioStartedAt: Double, now: Double = Date().timeIntervalSince1970) {
+        guard isActive(now: now), !text.isEmpty, audioStartedAt.isFinite,
+              audioStartedAt >= activation, audioStartedAt <= now else { return }
+        lastText = String(text.prefix(300)); lastTextAt = now
+    }
+    func write(_ metrics: [String: Any], now: Double = Date().timeIntervalSince1970) {
+        guard isActive(now: now), now - lastWrite >= 1 else { return }
+        var value = metrics.mapValues { item -> Any in
+            if let number = item as? NSNumber, !number.doubleValue.isFinite { return NSNull() }; return item
+        }
+        value.merge(["pid": getpid(), "at": now, "expires": until, "lastText": lastText as Any? ?? NSNull(), "lastTextAt": lastTextAt as Any? ?? NSNull()]) { _, new in new }
+        guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return }
+        let path = directory.appendingPathComponent("wake-debug.json").path
+        if let type = (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType, type != .typeRegular { return }
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }; _ = fchmod(fd, 0o600)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true); defer { try? file.close() }
+        if (try? file.write(contentsOf: data)) != nil { lastWrite = now }
+    }
 }
 
 final class CohereWake {
     private let audio = CoherePCM(capacity: 64000, threshold: 0.0015), worker: CohereWorker
     private var timer: Timer?, waiter: UUID?, request: String?, generation = 0
     private var expectedAudio: TimeInterval?, started = ProcessInfo.processInfo.systemUptime, lastAsked = -Double.infinity, readySent = false
+    private let debug = WakeDiagnostics()
+    private var micName = "", timerTicks = 0, submitted = 0, completed = 0, empty = 0, nonempty = 0
+    private var lastTick: Double?, maxTickDelay = 0.0, lastDuration = 0.0
     var startupStatus: String? { readySent ? nil : worker.isReady ? "Cohere 호출어 마이크 연결 중" : worker.status }
     init(worker: CohereWorker = .shared) { self.worker = worker }
     func stallReason() -> String? {
@@ -842,6 +899,7 @@ final class CohereWake {
     }
     func start(_ mic: Mic, device: AVCaptureDevice, locale: Locale, ready: @escaping () -> Void,
                heard: @escaping (String) -> Void, failed: @escaping (String) -> Void) {
+        micName = device.localizedName
         stop(); audio.reset(); readySent = false; expectedAudio = nil; started = ProcessInfo.processInfo.systemUptime; let g = generation
         waiter = worker.warm { [weak self] result in
             guard let self, self.generation == g else { return }
@@ -854,18 +912,38 @@ final class CohereWake {
                     self.readySent = true; ready()
                 }
             }) { result in if case .failure(let error) = result { failed(error.localizedDescription) } }
-            self.timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                guard let self, self.generation == g, self.readySent, self.request == nil else { return }
+            self.lastTick = ProcessInfo.processInfo.systemUptime
+            let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                guard let self, self.generation == g else { return }
                 let now = ProcessInfo.processInfo.systemUptime
+                self.timerTicks += 1; self.maxTickDelay = max(self.maxTickDelay, now - (self.lastTick ?? now)); self.lastTick = now
+                defer { self.writeDiagnostics() }
+                guard self.readySent, self.request == nil else { return }
+                let bufferedAt = self.audio.lastBufferTime ?? now   // read before copying: a newer buffer can only make this estimate conservative
                 guard now - self.lastAsked >= 0.8, let pcm = self.audio.wakeWindow(now: now) else { return }
-                self.lastAsked = now
+                let audioStartedAt = Date().timeIntervalSince1970 - Double(pcm.count) / 16000
+                    - max(0, ProcessInfo.processInfo.systemUptime - bufferedAt)
+                self.lastAsked = now; self.submitted += 1
                 self.request = self.worker.transcribe(pcm, language: locale.language.languageCode?.identifier ?? "ko") { [weak self] result in
                     guard let self, self.generation == g else { return }
-                    self.request = nil
-                    switch result { case .success(let text): if !text.isEmpty { heard(text) }; case .failure(let error): failed(error.localizedDescription) }
+                    self.request = nil; self.completed += 1; self.lastDuration = max(0, ProcessInfo.processInfo.systemUptime - now)
+                    switch result {
+                    case .success(let text):
+                        if text.isEmpty { self.empty += 1 } else { self.nonempty += 1; self.debug.record(text, audioStartedAt: audioStartedAt); heard(text) }
+                    case .failure(let error): failed(error.localizedDescription)
+                    }
+                    self.writeDiagnostics()
                 }
             }
+            self.timer = timer; RunLoop.main.add(timer, forMode: .common)
         }
+    }
+    private func writeDiagnostics() {
+        guard debug.isActive() else { return }
+        var value = audio.diagnostics()
+        value.merge(["micName": micName, "workerReady": worker.isReady, "timerTicks": timerTicks, "timerMaxDelay": maxTickDelay,
+                     "asrSubmitted": submitted, "asrCompleted": completed, "asrEmpty": empty, "asrNonempty": nonempty, "asrLastDuration": lastDuration]) { _, new in new }
+        debug.write(value)
     }
 }
 // MARK: end Cohere
