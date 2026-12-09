@@ -1,10 +1,10 @@
-# Cohere Nano 호출어·명령 인식 교체
+# Cohere Transcribe 2 호출어·명령 인식 교체
 
 사용자는 “헤이 애티커스”로 키보드 없이 Mac을 부르고 YouTube·개발 세션을 조작하려 한다. Apple 호출어 인식은 PCM을 받고 있어도 결과가 멈춘 상태를 대기로 표시할 수 있다. 요청 인식 모델만 바꾸면 호출어 경로는 그대로이므로 두 경로를 함께 교체한다.
 
 ## 선택과 근거
 
-영상에서 소개한 Cohere Transcribe 2 Nano를 MLX로 로컬 실행한다. Apple 경로 유지보다 호출어 인식기를 실제 교체할 수 있고, 2B 모델보다 메모리 사용이 작다. 이 Mac(M4 Pro, 48GB)에서 8bit Nano로 한국어 합성 파일 8개를 각 3회 처리했다. 준비 후 중앙값 38.4ms, 최대 104.6ms였다. 이것은 파일 처리 시간이며 실제 마이크·상시 호출·명령 실행 지연이나 사람 발화 정확도는 검증하지 않았다.
+사용자는 한국어 인식 품질을 우선해 두 모델 중 좋은 모델을 선택하도록 요청했다. 공식 한국어 평가에서 더 좋은 결과를 낸 Cohere Transcribe 2의 2B BF16 모델을 MLX로 로컬 실행한다. 이 Mac(M4 Pro, 48GB)에서 한국어 합성 파일 8개를 각 3회 처리한 결과, 준비 후 중앙값 164.2ms, p95 460.9ms, 최대 689.8ms였고 MLX 활성 메모리는 약 4.04GiB였다. 호출어와 명령의 전사는 일관됐다. 이것은 녹음 완료 후 모델 처리 시간이며 실제 마이크·상시 호출·명령 실행 지연이나 사람 발화 정확도는 검증하지 않았다. 합성 예문의 결과만으로 Nano보다 사람의 말을 정확히 알아듣는다고 주장하지 않는다.
 
 ## 경계와 동작
 
@@ -21,6 +21,6 @@
 
 가짜 worker로 프로토콜·종료·기한·오래된 응답을, 순수 PCM fixture로 버퍼·발화 종료를 검증한다. 실제 모델에 합성 파일을 보내고 네이티브 통신 경계까지 확인한다. 전체 `./check --all`과 Swift 빌드를 통과한 뒤 서명한 새 앱을 설치한다. 백업 복사본은 만들지 않는다. 실제 브라우저 조작은 Aside MCP만 사용하며 사전·사후 player 상태와 입력 포커스를 확인한다. 설치 앱이 새 worker와 선택된 마이크로 대기하는지 확인한 뒤 사용자에게 실제 호출 1회를 요청한다. 사람의 발화 검증 전에는 실제 음성 기능 완료로 보고하지 않는다.
 
-공식 모델: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
+공식 모델 및 한국어 평가: https://huggingface.co/CohereLabs/cohere-transcribe-2.0
 
-고정 체크포인트: `mlx-community/cohere-transcribe-2.0-nano-8bit`, revision `a672c2ff33b580749bd81473b4526a1a0b021e9f`. Python 3.12 / mlx-audio 0.6.10 / MLX 0.32.5.
+고정 체크포인트: `mlx-community/cohere-transcribe-2.0-bf16`, revision `238024eb52ebbcdda2d2aa90dc5c6bc8f178106b`. Python 3.12 / mlx-audio 0.6.10 / MLX 0.32.5.

@@ -40,8 +40,8 @@ import sys
 from huggingface_hub import snapshot_download
 
 runtime_dir = Path(sys.argv[1]).expanduser().resolve()
-model_id = "mlx-community/cohere-transcribe-2.0-nano-8bit"
-revision = "a672c2ff33b580749bd81473b4526a1a0b021e9f"
+model_id = "mlx-community/cohere-transcribe-2.0-bf16"
+revision = "238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"
 model_path = snapshot_download(repo_id=model_id, revision=revision)
 metadata = {"model":model_id, "revision":revision, "modelPath":str(Path(model_path).resolve()), "sampleRate":16000}
 temporary = runtime_dir / ".runtime.json.tmp"

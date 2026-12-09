@@ -631,8 +631,8 @@ final class Whisper: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
 // One local model process, one request in flight. All state below is owned by the main queue.
 final class CohereWorker {
     static let shared = CohereWorker()
-    static let model = "mlx-community/cohere-transcribe-2.0-nano-8bit"
-    static let revision = "a672c2ff33b580749bd81473b4526a1a0b021e9f"
+    static let model = "mlx-community/cohere-transcribe-2.0-bf16"
+    static let revision = "238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"
     struct Failed: LocalizedError { let errorDescription: String?; init(_ message: String) { errorDescription = message } }
     private struct Request {
         let id: String, body: Data, done: (Result<String, Error>) -> Void

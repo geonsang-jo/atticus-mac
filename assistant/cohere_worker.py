@@ -18,8 +18,8 @@ import os
 from pathlib import Path
 import sys
 
-MODEL_ID = "mlx-community/cohere-transcribe-2.0-nano-8bit"
-MODEL_REVISION = "a672c2ff33b580749bd81473b4526a1a0b021e9f"
+MODEL_ID = "mlx-community/cohere-transcribe-2.0-bf16"
+MODEL_REVISION = "238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"
 SAMPLE_RATE = 16000
 MAX_SAMPLES = 30 * SAMPLE_RATE
 MAX_PCM_BYTES = MAX_SAMPLES * 4

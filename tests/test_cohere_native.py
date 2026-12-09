@@ -67,7 +67,7 @@ cue.append(Array(repeating:0.02,count:16000),now:2.1); print(cue.hasVoice)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "worker.py"
             path.write_text('''import json,sys,time,base64
-print(json.dumps({"type":"ready","sampleRate":16000,"model":"mlx-community/cohere-transcribe-2.0-nano-8bit","revision":"a672c2ff33b580749bd81473b4526a1a0b021e9f"}),flush=True)
+print(json.dumps({"type":"ready","sampleRate":16000,"model":"mlx-community/cohere-transcribe-2.0-bf16","revision":"238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"}),flush=True)
 for line in sys.stdin:
  r=json.loads(line)
  assert r["language"]=="ko" and r["sampleRate"]==16000
@@ -109,7 +109,7 @@ let end=Date().addingTimeInterval(3)
 while wrongError.isEmpty && Date()<end { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
 precondition(!wrongReady && !wrong.isReady && wrongError.contains("revision"))
 var ready=false, failure=""
-let silent=CohereWorker(makeProcess:{process("import json,sys,time; print(json.dumps({'type':'ready','sampleRate':16000,'model':'mlx-community/cohere-transcribe-2.0-nano-8bit','revision':'a672c2ff33b580749bd81473b4526a1a0b021e9f'})); sys.stdin.readline(); time.sleep(5)")},startupTimeout:1,requestTimeout:0.1)
+let silent=CohereWorker(makeProcess:{process("import json,sys,time; print(json.dumps({'type':'ready','sampleRate':16000,'model':'mlx-community/cohere-transcribe-2.0-bf16','revision':'238024eb52ebbcdda2d2aa90dc5c6bc8f178106b'})); sys.stdin.readline(); time.sleep(5)")},startupTimeout:1,requestTimeout:0.1)
 _ = silent.warm { r in if case .success = r { ready=true } }
 while !ready && Date()<end { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
 precondition(ready)

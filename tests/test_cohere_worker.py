@@ -67,7 +67,7 @@ class CohereWorkerTests(unittest.TestCase):
         code = self.worker.run_worker(transcriber, io.BytesIO(json.dumps(self.request(id="재생-1")).encode()+b"\n"), sink)
         output = [json.loads(line) for line in sink.getvalue().splitlines()]
         self.assertEqual(code, 0)
-        self.assertEqual(output[0], {"type": "ready", "model": "mlx-community/cohere-transcribe-2.0-nano-8bit", "revision": "a672c2ff33b580749bd81473b4526a1a0b021e9f", "sampleRate": 16000})
+        self.assertEqual(output[0], {"type": "ready", "model": "mlx-community/cohere-transcribe-2.0-bf16", "revision": "238024eb52ebbcdda2d2aa90dc5c6bc8f178106b", "sampleRate": 16000})
         self.assertEqual(output[1], {"type": "result", "id": "재생-1", "text": "유튜브 재생해줘."})
         self.assertAlmostEqual(transcriber.calls[0][0][0], 0.02, places=6)
         self.assertEqual(transcriber.calls[0][1], "ko")

@@ -4,8 +4,8 @@
 
 **음성 사용:** 설정한 호출어(예: “헤이 애티커스”) → 마이크 준비 안내음 → 한국어 요청 → 답변 후 호출어 대기. 매 요청마다 호출어가 필요합니다. 한 호흡으로 호출어와 요청을 붙여 말하기와 낭독 중 끼어들기는 첫 버전 범위에 포함하지 않습니다.
 
-- **Nano**를 선택하면 [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)로 호출어와 요청을 모두 로컬 인식합니다. Apple Silicon용 MLX를 사용하며 모델을 한 번 준비한 뒤 인터넷·API 키 없이 동작합니다. `Speech`·`Dictation`·`Whisper` 선택도 유지합니다. 초기 모델 선택은 `Speech`이며, Nano를 쓰려면 아래 설치와 모델 선택이 필요합니다.
-- Nano는 마이크 권한이 필요합니다. Apple Speech 경로는 음성 인식 권한도 필요합니다. “호출어 대기 중”은 모델이 준비되고 실제 마이크가 열린 뒤에만 표시됩니다. 패널 표시나 작업 감시는 호출어 대기를 막지 않습니다.
+- **Transcribe 2**를 선택하면 [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)의 **2B BF16 모델**로 호출어와 요청을 모두 로컬 인식합니다. Apple Silicon용 MLX 변환 모델을 사용하며 모델을 한 번 준비한 뒤 인터넷·API 키 없이 동작합니다. 한국어 인식 품질을 우선해 2B 모델을 사용합니다. `Speech`·`Dictation`·`Whisper` 선택도 유지합니다. 초기 모델 선택은 `Speech`이며, Transcribe 2를 쓰려면 아래 설치와 모델 선택이 필요합니다.
+- Transcribe 2는 마이크 권한이 필요합니다. Apple Speech 경로는 음성 인식 권한도 필요합니다. “호출어 대기 중”은 모델이 준비되고 실제 마이크가 열린 뒤에만 표시됩니다. 패널 표시나 작업 감시는 호출어 대기를 막지 않습니다.
 - 마이크를 자동으로 두면 현재 macOS 소리 출력 기기에 연결된 마이크를 사용하고, 출력 변경도 따라갑니다. 해당 기기의 마이크를 찾을 수 없으면 대기를 멈추고 입력 장치 선택을 안내합니다. 특정 마이크를 저장했다면 해당 선택을 우선합니다. 한국어 호출어 “헤이 애티커스”는 인식기의 “헤이 에티커스” 표기도 받아들입니다.
 - 현재 YouTube 제어 대상은 **Aside** 브라우저입니다. YouTube가 명시된 미지원 요청과 일반 질문도 로컬에서 지원 범위를 안내합니다. Aside CLI와 연결된 프로필이 필요합니다. 여러 영상 탭은 음성으로 선택합니다.
 - 기본 assistant 모드에서 이해하지 못한 요청은 다시 말해 달라는 안내로 끝납니다. 일반 AI의 키보드·마우스 자동 조작으로 넘기지 않습니다. 탭 선택 목록이 없거나 만료됐을 때도 같습니다. upstream의 일반 요청 처리는 assistant 모드를 끈 경우에만 사용합니다.
@@ -39,13 +39,13 @@ ATTICUS_LOCAL_BUILD=1 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer b
 
 결과 앱은 `work/Atticus.app`입니다. 빠른 로컬 개발 빌드에는 `ATTICUS_DEBUG_BUILD=1`을 추가할 수 있습니다. 일반 `./build.sh`는 아래 upstream 방식으로 설치하고 로그인 시 실행을 등록합니다. 새 Python 모듈은 `assistant/`에 있으며, 로컬 설정·실행 기록과 검증 산출물은 커밋하지 않습니다.
 
-Nano 준비(Apple Silicon, `uv` 필요):
+Transcribe 2 준비(Apple Silicon, `uv` 필요):
 
 ```sh
 ./scripts/setup-cohere.sh
 ```
 
-런타임은 `~/.config/atticus/cohere`에 설치합니다. MLX Audio와 모델 리비전을 고정하며 앱은 자동으로 모델을 다운로드하지 않습니다. 설치 후 Voice & Sound → Speech model → **Nano**를 선택하세요. 호출어·요청 언어는 각각 선택한 언어를 사용합니다. 시작 시 모델 로드와 첫 추론 준비를 마친 뒤 호출 대기로 전환합니다. 호출 감지는 최근 오디오를 짧게 나누어 처리하고 요청은 발화가 끝난 뒤 확정합니다. 준비·연결 오류는 호출어 상태에 표시하며 다른 인식기로 조용히 바꾸지 않습니다.
+런타임은 `~/.config/atticus/cohere`에 설치합니다. MLX Audio와 모델 리비전을 고정하며 앱은 자동으로 모델을 다운로드하지 않습니다. BF16 모델 파일은 약 4.3GB이며 M4 Pro에서 모델의 MLX 활성 메모리는 약 4GiB였습니다. 설치 후 Voice & Sound → Speech model → **Transcribe 2**를 선택하세요. 호출어·요청 언어는 각각 선택한 언어를 사용합니다. 시작 시 모델 로드와 첫 추론 준비를 마친 뒤 호출 대기로 전환합니다. 호출 감지는 최근 오디오를 짧게 나누어 처리하고 요청은 발화가 끝난 뒤 확정합니다. 준비·연결 오류는 호출어 상태에 표시하며 다른 인식기로 조용히 바꾸지 않습니다.
 
 모델은 음성→텍스트 변환을 담당합니다. 명령 해석과 YouTube·세션·테스트 동작은 기존의 제한된 어댑터가 수행합니다. 파일 기반 속도 시험은 실제 사람의 호출 성공률이나 전체 실행 지연을 보장하지 않습니다.
 
