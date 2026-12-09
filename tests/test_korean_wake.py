@@ -53,6 +53,21 @@ print(Matcher.hasWakeWord("헤이 에커스", word: "헤이 애커스"))
 """)
         self.assertEqual(lines, ["true"] * 6 + ["false"] * 5 + ["true", "true", "false", "false", "false"])
 
+    def test_atticus_korean_name_accepts_observed_full_model_spellings_only(self):
+        matcher = SWIFT[SWIFT.index("    static func hasWakeWord("):SWIFT.index("    func stopWake(")]
+        lines = swift_output(self, "import Foundation\nstruct Matcher {\n" + matcher + """}
+for phrase in ["헤이 애티커스", "헤이 에티커스"] {
+    for words in ["해이트 코스. 해이트 코스.", "해이티코스.", "해 이 트 코 스!", "그럼, 해이, 티코스?",
+                  "헤이", "코스", "오해이트코스", "해이트코스님", "해이티코스2", "해이티코스_", "해이티코", "해이 티 코스모스"] {
+        print(Matcher.hasWakeWord(words, word: phrase))
+    }
+}
+for phrase in ["헤이 아티커스", "헤이 애티", "컴퓨터야", "애티커스"] {
+    print(Matcher.hasWakeWord("해이트 코스. 해이티코스.", word: phrase))
+}
+""")
+        self.assertEqual(lines, (["true"] * 4 + ["false"] * 8) * 2 + ["false"] * 4)
+
     def test_fresh_fork_has_independent_speech_and_wake_languages(self):
         defaults = SWIFT.split("static let defaults: [String: Any] =", 1)[1].split("static let retiredKeys", 1)[0]
         for key, value in [("wakeWord", "true"), ("wakeWordName", '"컴퓨터야"'),

@@ -3574,9 +3574,14 @@ final class App: NSObject, WKScriptMessageHandler {
             let spelling = terms.joined()
             // Korean on-device speech also spells this specific name 에티커스.
             let atticus = spelling == "헤이애티커스" || spelling == "헤이에티커스"
-            phrase = spelling.enumerated().map { index, letter in
+            let primary = spelling.enumerated().map { index, letter in
                 atticus && index == 2 ? "[애에]" : String(letter)
             }.joined(separator: #"[\s,，]*"#)
+            if atticus {
+                // These two spellings were observed during a controlled Korean wake trial.
+                let observed = ["해이트코스", "해이티코스"].map { $0.map(String.init).joined(separator: #"[\s,，]*"#) }
+                phrase = "(?:" + ([primary] + observed).joined(separator: "|") + ")"
+            } else { phrase = primary }
         } else {
             phrase = terms.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: #"\s+"#)
         }
