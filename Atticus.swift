@@ -783,9 +783,24 @@ final class CoherePCM: @unchecked Sendable {
     private var acceptAfter = -Double.infinity
     private var buffers = 0, frames = 0, gateBuffers = 0
     private var latestRMS = 0.0, maxRMS = 0.0
+    private var lastVoiceFrame: Int?
+    private var spans: [(start: Int, end: Int, at: TimeInterval)] = []
+    struct WakeWindow {
+        let samples: [Float], voiceFrame: Int, trailing: Bool, startedAt: TimeInterval
+    }
+    struct DecodeGate {
+        private var voiceFrame: Int?, trailingSubmitted = false
+        mutating func accept(_ window: WakeWindow) -> Bool {
+            if voiceFrame != window.voiceFrame {
+                voiceFrame = window.voiceFrame; trailingSubmitted = window.trailing; return true
+            }
+            guard window.trailing, !trailingSubmitted else { return false }
+            trailingSubmitted = true; return true
+        }
+    }
     init(capacity: Int, threshold: Float = 0.004) { self.capacity = capacity; self.threshold = threshold }
-    func reset() { lock.withLock { samples = []; lastVoice = nil; lastBuffer = nil; voiced = 0; converter = nil; acceptAfter = -Double.infinity; buffers = 0; frames = 0; gateBuffers = 0; latestRMS = 0; maxRMS = 0 } }
-    func ignoreBefore(_ time: TimeInterval) { lock.withLock { acceptAfter = time; samples = []; lastVoice = nil; voiced = 0 } }
+    func reset() { lock.withLock { samples = []; lastVoice = nil; lastBuffer = nil; voiced = 0; converter = nil; acceptAfter = -Double.infinity; buffers = 0; frames = 0; gateBuffers = 0; latestRMS = 0; maxRMS = 0; lastVoiceFrame = nil; spans = [] } }
+    func ignoreBefore(_ time: TimeInterval) { lock.withLock { acceptAfter = time; samples = []; lastVoice = nil; voiced = 0; lastVoiceFrame = nil; spans = [] } }
     func append(_ buffer: AVAudioPCMBuffer) {
         let target = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
         lock.lock(); defer { lock.unlock() }
@@ -809,17 +824,26 @@ final class CoherePCM: @unchecked Sendable {
         lastBuffer = now; buffers += 1; frames += values.count
         guard now >= acceptAfter else { return }
         samples.append(contentsOf: values); if samples.count > capacity { samples.removeFirst(samples.count - capacity) }
+        spans.append((frames - values.count, frames, now - Double(values.count) / 16000))
+        let retainedStart = frames - samples.count
+        spans.removeAll { $0.end <= retainedStart }
         let power = values.reduce(Float(0)) { $0 + $1 * $1 } / Float(values.count)
         latestRMS = power.isFinite ? sqrt(Double(power)) : 0; maxRMS = max(maxRMS, latestRMS)
-        if power >= threshold * threshold { lastVoice = now; voiced += values.count; gateBuffers += 1 }
+        if power >= threshold * threshold { lastVoice = now; lastVoiceFrame = frames; voiced += values.count; gateBuffers += 1 }
     }
     var hasVoice: Bool { lock.withLock { voiced >= 1600 } }
     var lastBufferTime: TimeInterval? { lock.withLock { lastBuffer } }
     func snapshot() -> [Float] { lock.withLock { samples } }
     func wakeWindow(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Float]? {
+        wakeSnapshot(now: now)?.samples
+    }
+    func wakeSnapshot(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> WakeWindow? {
         lock.withLock {
-            guard voiced >= 1600, samples.count >= 8000, let lastVoice, now - lastVoice <= 1.2 else { return nil }
-            return samples
+            let retainedStart = frames - samples.count
+            guard voiced >= 1600, samples.count >= 8000, let lastBuffer, let lastVoiceFrame, let first = spans.first,
+                  max(0, now - lastBuffer) <= 1.2, lastVoiceFrame > retainedStart else { return nil }
+            let startedAt = first.at + Double(max(0, retainedStart - first.start)) / 16000
+            return WakeWindow(samples: samples, voiceFrame: lastVoiceFrame, trailing: frames - lastVoiceFrame >= 4000, startedAt: startedAt)
         }
     }
     func shouldEndUtterance(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
@@ -880,6 +904,7 @@ final class WakeDiagnostics {
 
 final class CohereWake {
     private let audio = CoherePCM(capacity: 64000, threshold: 0.0015), worker: CohereWorker
+    private var decodeGate = CoherePCM.DecodeGate()
     private var timer: Timer?, waiter: UUID?, request: String?, generation = 0
     private var expectedAudio: TimeInterval?, started = ProcessInfo.processInfo.systemUptime, lastAsked = -Double.infinity, readySent = false
     private let debug = WakeDiagnostics()
@@ -900,7 +925,7 @@ final class CohereWake {
     func start(_ mic: Mic, device: AVCaptureDevice, locale: Locale, ready: @escaping () -> Void,
                heard: @escaping (String) -> Void, failed: @escaping (String) -> Void) {
         micName = device.localizedName
-        stop(); audio.reset(); readySent = false; expectedAudio = nil; started = ProcessInfo.processInfo.systemUptime; let g = generation
+        stop(); audio.reset(); decodeGate = .init(); readySent = false; expectedAudio = nil; started = ProcessInfo.processInfo.systemUptime; let g = generation
         waiter = worker.warm { [weak self] result in
             guard let self, self.generation == g else { return }
             if case .failure(let error) = result { failed(error.localizedDescription); return }
@@ -919,10 +944,10 @@ final class CohereWake {
                 self.timerTicks += 1; self.maxTickDelay = max(self.maxTickDelay, now - (self.lastTick ?? now)); self.lastTick = now
                 defer { self.writeDiagnostics() }
                 guard self.readySent, self.request == nil else { return }
-                let bufferedAt = self.audio.lastBufferTime ?? now   // read before copying: a newer buffer can only make this estimate conservative
-                guard now - self.lastAsked >= 0.8, let pcm = self.audio.wakeWindow(now: now) else { return }
-                let audioStartedAt = Date().timeIntervalSince1970 - Double(pcm.count) / 16000
-                    - max(0, ProcessInfo.processInfo.systemUptime - bufferedAt)
+                guard now - self.lastAsked >= 0.8, let window = self.audio.wakeSnapshot(now: now), self.decodeGate.accept(window) else { return }
+                let pcm = window.samples
+                let audioStartedAt = Date().timeIntervalSince1970
+                    - max(0, ProcessInfo.processInfo.systemUptime - window.startedAt)
                 self.lastAsked = now; self.submitted += 1
                 self.request = self.worker.transcribe(pcm, language: locale.language.languageCode?.identifier ?? "ko") { [weak self] result in
                     guard let self, self.generation == g else { return }
@@ -10658,7 +10683,8 @@ func checkMic() {
 }
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in checkMic() }
 let app = App()
-Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in app.wakeTick() }
+let wakeTickTimer = Timer(timeInterval: 1, repeats: true) { _ in app.wakeTick() }
+RunLoop.main.add(wakeTickTimer, forMode: .common)
 let agentsUI = AgentPanels()
 let routineWake = RoutineWake()
 let onboarding = Onboarding()

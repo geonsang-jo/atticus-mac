@@ -64,6 +64,7 @@ print("private bounded diagnostic checked")
     def test_wake_timer_runs_in_event_tracking_and_pcm_metrics_cover_gate(self):
         wake = self.source.split("final class CohereWake {", 1)[1].split("// MARK: end Cohere", 1)[0]
         self.assertIn("RunLoop.main.add(timer, forMode: .common)", wake)
+        outer = self.source.split("let app = App()\n", 1)[1].split("let agentsUI", 1)[0]
         pcm = self.source.split("final class CoherePCM", 1)[1].split("final class WakeDiagnostics", 1)[0]
         native = 'import Foundation\nimport CoreFoundation\nimport AVFAudio\nfinal class CoherePCM' + pcm + '''
 let mode=RunLoop.Mode("NSEventTrackingRunLoopMode")
@@ -72,9 +73,13 @@ var ordinary=0, common=0
 let a=Timer(timeInterval:0.01,repeats:true){_ in ordinary += 1}
 let b=Timer(timeInterval:0.01,repeats:true){_ in common += 1}
 RunLoop.main.add(a,forMode:.default); RunLoop.main.add(b,forMode:.common)
-let end=Date().addingTimeInterval(0.08)
+final class FakeWakeReceiver { var ticks=0;func wakeTick() { ticks += 1 } }
+let app=FakeWakeReceiver()
+''' + outer + '''
+let end=Date().addingTimeInterval(1.1)
 while Date()<end { RunLoop.main.run(mode:mode,before:end) }
 a.invalidate();b.invalidate();precondition(ordinary==0 && common>0)
+print("outer wakeTick",app.ticks>0)
 let audio=CoherePCM(capacity:64000,threshold:0.0015)
 audio.append(Array(repeating:0,count:640),now:1)
 var stats=audio.diagnostics(now:1)
@@ -84,7 +89,9 @@ precondition(stats["gateBuffers"] as? Int==1 && stats["lastVoiceAge"] as? Double
 precondition(abs((stats["latestRMS"] as! Double)-0.02)<0.00001)
 print("common-mode timer and gate metrics checked")
 '''
-        self.assertIn("common-mode timer and gate metrics checked", run_swift(self, native))
+        output = run_swift(self, native)
+        self.assertIn("outer wakeTick true", output)
+        self.assertIn("common-mode timer and gate metrics checked", output)
 
     def test_selected_engine_replaces_wake_and_foreground_without_apple_fallback(self):
         self.assertIn("final class CohereWorker", self.source)
@@ -132,6 +139,80 @@ print(!cue.hasVoice && cue.snapshot().isEmpty)
 cue.append(Array(repeating:0.02,count:16000),now:2.1); print(cue.hasVoice)
 '''
         self.assertEqual(run_swift(self, native).splitlines(), ["true"] * 5 + ["true true"] + ["true"] * 5)
+
+    def test_wake_window_keeps_retained_voice_after_timer_jitter(self):
+        pcm = self.source.split("final class CoherePCM", 1)[1].split("final class WakeDiagnostics", 1)[0]
+        native = "import Foundation\nimport AVFAudio\nfinal class CoherePCM" + pcm + '''
+let audio=CoherePCM(capacity:64000,threshold:0.0015); var now=0.0
+for _ in 0..<37 { now += 0.04; audio.append(Array(repeating:0.02,count:640),now:now) }
+let voiceFrames=audio.snapshot().count
+for _ in 0..<47 { now += 0.04; audio.append(Array(repeating:0,count:640),now:now) }
+print(audio.snapshot().filter { $0 != 0 }.count==voiceFrames)
+print(audio.wakeWindow(now:now) != nil)
+print(audio.wakeWindow(now:now+1.21) == nil)
+for _ in 0..<100 { now += 0.04; audio.append(Array(repeating:0,count:640),now:now) }
+print(audio.wakeWindow(now:now) == nil)
+'''
+        self.assertEqual(run_swift(self, native).splitlines(), ["true"] * 4)
+
+    def test_wake_decode_gate_accepts_new_voice_and_only_one_final_context(self):
+        pcm = self.source.split("final class CoherePCM", 1)[1].split("final class WakeDiagnostics", 1)[0]
+        native = "import Foundation\nimport AVFAudio\nfinal class CoherePCM" + pcm + '''
+let audio=CoherePCM(capacity:64000,threshold:0.0015); var gate=CoherePCM.DecodeGate()
+audio.append(Array(repeating:0,count:16000),now:1); print(audio.wakeSnapshot(now:1) == nil)
+audio.append(Array(repeating:0.02,count:8000),now:2)
+let partial=audio.wakeSnapshot(now:2)!
+print(!partial.trailing && gate.accept(partial),!gate.accept(partial))
+let delayedSamePCM=audio.wakeSnapshot(now:2.8)!
+print(!delayedSamePCM.trailing,!gate.accept(delayedSamePCM))
+audio.append(Array(repeating:0,count:4800),now:3.1)
+let final=audio.wakeSnapshot(now:3.1)!
+print(final.trailing && gate.accept(final),!gate.accept(final))
+audio.append(Array(repeating:0,count:640),now:3.14)
+print(!gate.accept(audio.wakeSnapshot(now:3.14)!))
+audio.append(Array(repeating:0.02,count:3200),now:3.34)
+print(gate.accept(audio.wakeSnapshot(now:3.34)!))
+let delayed=CoherePCM(capacity:64000,threshold:0.0015);var delayedGate=CoherePCM.DecodeGate()
+delayed.append(Array(repeating:0.02,count:23680),now:1.48)
+delayed.append(Array(repeating:0,count:30080),now:3.36)
+let ended=delayed.wakeSnapshot(now:3.36)!
+print(ended.trailing && delayedGate.accept(ended),!delayedGate.accept(ended))
+'''
+        self.assertEqual(run_swift(self, native).splitlines(), ["true", "true true", "true true", "true true", "true", "true", "true true"])
+
+    def test_wake_snapshot_keeps_oldest_audio_time_across_capture_gap(self):
+        classes = self.source.split("final class CoherePCM", 1)[1].split("final class CohereWake", 1)[0]
+        native = "import Foundation\nimport AVFAudio\nfinal class CoherePCM" + classes + '''
+let audio=CoherePCM(capacity:64000,threshold:0.0015)
+audio.append(Array(repeating:0.02,count:8000),now:10)
+audio.append(Array(repeating:0.02,count:1600),now:12.6)
+let snapshot=audio.wakeSnapshot(now:12.6)!
+precondition(abs(snapshot.startedAt-9.5)<0.000001,"capture gap was compressed out of the audio timeline")
+let trimmed=CoherePCM(capacity:8000,threshold:0.0015)
+trimmed.append(Array(repeating:0.02,count:8000),now:10)
+trimmed.append(Array(repeating:0.02,count:1600),now:12.6)
+precondition(abs(trimmed.wakeSnapshot(now:12.6)!.startedAt-9.6)<0.000001,"partial span trim lost its timestamp")
+let folder=URL(fileURLWithPath:NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+defer { try? FileManager.default.removeItem(at:folder) }
+let flag=folder.appendingPathComponent("wake-debug-until"), output=folder.appendingPathComponent("wake-debug.json")
+try "1020".write(to:flag,atomically:true,encoding:.utf8)
+try FileManager.default.setAttributes([.posixPermissions:0o600,.modificationDate:Date(timeIntervalSince1970:1011)],ofItemAtPath:flag.path)
+let debug=WakeDiagnostics(directory:folder)
+debug.record("old audio before activation",audioStartedAt:1000+snapshot.startedAt,now:1013)
+debug.write(["pcmFrames":snapshot.samples.count],now:1013)
+var json=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition(json["lastText"] is NSNull,"old audio became opt-in after a capture gap")
+audio.append(Array(repeating:0.02,count:64000),now:17)
+let fresh=audio.wakeSnapshot(now:17)!
+precondition(abs(fresh.startedAt-13)<0.000001)
+debug.record("new audio after activation",audioStartedAt:1000+fresh.startedAt,now:1017)
+debug.write(["pcmFrames":fresh.samples.count],now:1017)
+json=try JSONSerialization.jsonObject(with:Data(contentsOf:output)) as! [String:Any]
+precondition(json["lastText"] as? String=="new audio after activation")
+print("capture-gap privacy timeline checked")
+'''
+        self.assertIn("capture-gap privacy timeline checked", run_swift(self, native))
 
     def test_worker_serializes_requests_ignores_wrong_ids_and_cancels_stale_callbacks(self):
         self.assertIn("final class CohereWorker", self.source)
