@@ -645,6 +645,7 @@ final class CohereWorker {
     private var deadline: DispatchWorkItem?, deadlineID = UUID(), generation = 0, observer: NSObjectProtocol?
     private(set) var isReady = false
     private(set) var status = "Cohere 음성 모델 준비 중"
+    private(set) var lastModelSeconds: Double?, lastGenerationTokens: Int?
     init(makeProcess: @escaping () throws -> Process = CohereWorker.makeLocalProcess,
          startupTimeout: Double = 120, requestTimeout: Double = 30) {
         self.makeProcess = makeProcess; self.startupTimeout = startupTimeout; self.requestTimeout = requestTimeout
@@ -698,16 +699,16 @@ final class CohereWorker {
         return id
     }
     func cancelWarm(_ id: UUID?) { if let id { waiters.removeValue(forKey: id) } }
-    @discardableResult func transcribe(_ pcm: [Float], language: String = "ko", done: @escaping (Result<String, Error>) -> Void) -> String {
+    @discardableResult func transcribe(_ pcm: [Float], language: String = "ko", maxTokens: Int = 256, done: @escaping (Result<String, Error>) -> Void) -> String {
         let id = UUID().uuidString
         guard isReady else { DispatchQueue.main.async { done(.failure(Failed(self.status))) }; return id }
-        guard !pcm.isEmpty, pcm.count <= 480000, pcm.allSatisfy(\.isFinite) else {
+        guard !pcm.isEmpty, pcm.count <= 480000, pcm.allSatisfy(\.isFinite), (1...256).contains(maxTokens) else {
             DispatchQueue.main.async { done(.failure(Failed("Cohere 오디오 길이 또는 형식이 올바르지 않습니다."))) }; return id
         }
         var bytes = Data(capacity: pcm.count * 4)
         for sample in pcm { var value = sample.bitPattern.littleEndian; withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) } }
         do {
-            var body = try JSONSerialization.data(withJSONObject: ["id": id, "audio": bytes.base64EncodedString(), "sampleRate": 16000, "language": language])
+            var body = try JSONSerialization.data(withJSONObject: ["id": id, "audio": bytes.base64EncodedString(), "sampleRate": 16000, "language": language, "maxTokens": maxTokens])
             body.append(10); requests.append(Request(id: id, body: body, done: done)); pump()
         } catch { DispatchQueue.main.async { done(.failure(error)) } }
         return id
@@ -747,6 +748,13 @@ final class CohereWorker {
                 guard type == "result" || type == "error" else { fail("Cohere 음성 응답 종류 오류"); return }
                 active = nil; deadline?.cancel(); deadlineID = UUID()
                 if !request.cancelled {
+                    func metric(_ key: String) -> Double? {
+                        guard let number = event[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                              number.doubleValue.isFinite, number.doubleValue >= 0 else { return nil }
+                        return number.doubleValue
+                    }
+                    lastModelSeconds = metric("modelSeconds")
+                    lastGenerationTokens = metric("generationTokens").flatMap { Int(exactly: $0) }
                     if type == "result", let text = event["text"] as? String { request.done(.success(text.trimmingCharacters(in: .whitespacesAndNewlines))) }
                     else { request.done(.failure(Failed(event["error"] as? String ?? "Cohere 음성 인식 실패"))) }
                 }
@@ -767,7 +775,7 @@ final class CohereWorker {
         queued.filter { !$0.cancelled }.forEach { $0.done(.failure(error)) }
     }
     private func reset() {
-        generation += 1; deadline?.cancel(); deadlineID = UUID(); deadline = nil; isReady = false
+        generation += 1; deadline?.cancel(); deadlineID = UUID(); deadline = nil; isReady = false; lastModelSeconds = nil; lastGenerationTokens = nil
         output?.readabilityHandler = nil; try? input?.close(); try? output?.close(); input = nil; output = nil; buffer = Data()
         let p = process; process = nil; p?.terminationHandler = nil
         if p?.isRunning == true { p?.terminate() }
@@ -796,6 +804,16 @@ final class CoherePCM: @unchecked Sendable {
             }
             guard window.trailing, !trailingSubmitted else { return false }
             trailingSubmitted = true; return true
+        }
+    }
+    struct PendingWake {
+        private var gate = DecodeGate()
+        private(set) var window: WakeWindow?
+        mutating func observe(_ next: WakeWindow?) {
+            if let next, gate.accept(next) { window = next }
+        }
+        mutating func take() -> WakeWindow? {
+            defer { window = nil }; return window
         }
     }
     init(capacity: Int, threshold: Float = 0.004) { self.capacity = capacity; self.threshold = threshold }
@@ -904,12 +922,13 @@ final class WakeDiagnostics {
 
 final class CohereWake {
     private let audio = CoherePCM(capacity: 64000, threshold: 0.0015), worker: CohereWorker
-    private var decodeGate = CoherePCM.DecodeGate()
+    private var pending = CoherePCM.PendingWake()
     private var timer: Timer?, waiter: UUID?, request: String?, generation = 0
     private var expectedAudio: TimeInterval?, started = ProcessInfo.processInfo.systemUptime, lastAsked = -Double.infinity, readySent = false
     private let debug = WakeDiagnostics()
     private var micName = "", timerTicks = 0, submitted = 0, completed = 0, empty = 0, nonempty = 0
     private var lastTick: Double?, maxTickDelay = 0.0, lastDuration = 0.0
+    private var lastModelSeconds: Double?, lastGenerationTokens: Int?
     var startupStatus: String? { readySent ? nil : worker.isReady ? "Cohere 호출어 마이크 연결 중" : worker.status }
     init(worker: CohereWorker = .shared) { self.worker = worker }
     func stallReason() -> String? {
@@ -920,12 +939,12 @@ final class CohereWake {
     }
     func stop() {
         generation += 1; timer?.invalidate(); timer = nil; worker.cancelWarm(waiter); worker.cancel(request)
-        waiter = nil; request = nil
+        waiter = nil; request = nil; pending = .init()
     }
     func start(_ mic: Mic, device: AVCaptureDevice, locale: Locale, ready: @escaping () -> Void,
                heard: @escaping (String) -> Void, failed: @escaping (String) -> Void) {
         micName = device.localizedName
-        stop(); audio.reset(); decodeGate = .init(); readySent = false; expectedAudio = nil; started = ProcessInfo.processInfo.systemUptime; let g = generation
+        stop(); audio.reset(); readySent = false; expectedAudio = nil; started = ProcessInfo.processInfo.systemUptime; let g = generation
         waiter = worker.warm { [weak self] result in
             guard let self, self.generation == g else { return }
             if case .failure(let error) = result { failed(error.localizedDescription); return }
@@ -943,15 +962,17 @@ final class CohereWake {
                 let now = ProcessInfo.processInfo.systemUptime
                 self.timerTicks += 1; self.maxTickDelay = max(self.maxTickDelay, now - (self.lastTick ?? now)); self.lastTick = now
                 defer { self.writeDiagnostics() }
-                guard self.readySent, self.request == nil else { return }
-                guard now - self.lastAsked >= 0.8, let window = self.audio.wakeSnapshot(now: now), self.decodeGate.accept(window) else { return }
+                guard self.readySent else { return }
+                self.pending.observe(self.audio.wakeSnapshot(now: now))
+                guard self.request == nil, now - self.lastAsked >= 0.8, let window = self.pending.take() else { return }
                 let pcm = window.samples
                 let audioStartedAt = Date().timeIntervalSince1970
                     - max(0, ProcessInfo.processInfo.systemUptime - window.startedAt)
                 self.lastAsked = now; self.submitted += 1
-                self.request = self.worker.transcribe(pcm, language: locale.language.languageCode?.identifier ?? "ko") { [weak self] result in
+                self.request = self.worker.transcribe(pcm, language: locale.language.languageCode?.identifier ?? "ko", maxTokens: 64) { [weak self] result in
                     guard let self, self.generation == g else { return }
                     self.request = nil; self.completed += 1; self.lastDuration = max(0, ProcessInfo.processInfo.systemUptime - now)
+                    self.lastModelSeconds = self.worker.lastModelSeconds; self.lastGenerationTokens = self.worker.lastGenerationTokens
                     switch result {
                     case .success(let text):
                         if text.isEmpty { self.empty += 1 } else { self.nonempty += 1; self.debug.record(text, audioStartedAt: audioStartedAt); heard(text) }
@@ -967,7 +988,8 @@ final class CohereWake {
         guard debug.isActive() else { return }
         var value = audio.diagnostics()
         value.merge(["micName": micName, "workerReady": worker.isReady, "timerTicks": timerTicks, "timerMaxDelay": maxTickDelay,
-                     "asrSubmitted": submitted, "asrCompleted": completed, "asrEmpty": empty, "asrNonempty": nonempty, "asrLastDuration": lastDuration]) { _, new in new }
+                     "asrSubmitted": submitted, "asrCompleted": completed, "asrEmpty": empty, "asrNonempty": nonempty, "asrLastDuration": lastDuration,
+                     "asrModelSeconds": lastModelSeconds as Any? ?? NSNull(), "asrGenerationTokens": lastGenerationTokens as Any? ?? NSNull()]) { _, new in new }
         debug.write(value)
     }
 }

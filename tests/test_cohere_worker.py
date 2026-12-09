@@ -25,9 +25,9 @@ class FakeTranscriber:
     def warmup(self):
         self.warmed = True
 
-    def transcribe(self, samples, language):
+    def transcribe(self, samples, language, *, max_tokens=256):
         assert self.warmed
-        self.calls.append((samples, language))
+        self.calls.append((samples, language, max_tokens))
         if self.failure:
             failure, self.failure = self.failure, None
             raise failure
@@ -84,6 +84,44 @@ class CohereWorkerTests(unittest.TestCase):
         self.assertTrue(all(item["type"] == "error" for item in out[1:-1]))
         self.assertEqual(out[-1]["id"], "valid")
         self.assertEqual(len(transcriber.calls), 1)
+
+    def test_optional_token_budget_defaults_to_256_and_passes_wake_64(self):
+        _, out, transcriber = self.run_stream([self.request(), self.request(maxTokens=64), self.request(maxTokens=1), self.request(maxTokens=256)])
+        self.assertTrue(all(item["type"] == "result" for item in out[1:]))
+        self.assertEqual([call[2] for call in transcriber.calls], [256, 64, 1, 256])
+
+    def test_token_budget_rejects_non_integer_or_out_of_range_and_recovers(self):
+        invalid = [self.request(maxTokens=value) for value in [0, 257, -1, 64.0, True, False, None, "64"]]
+        _, out, transcriber = self.run_stream(invalid + [self.request(maxTokens=64)])
+        self.assertTrue(all(item["type"] == "error" for item in out[1:-1]))
+        self.assertEqual(out[-1]["type"], "result")
+        self.assertEqual([call[2] for call in transcriber.calls], [64])
+
+    def test_optional_metrics_are_returned_even_for_empty_model_text(self):
+        transcriber = FakeTranscriber()
+        transcriber.last_metrics = {"modelSeconds": 0.25, "generationTokens": 0}
+        transcriber.transcribe = lambda samples, language, **kwargs: ""
+        _, out, _ = self.run_stream([self.request()], transcriber)
+        self.assertEqual(out[1], {"type": "result", "id": "request-1", "text": "", "modelSeconds": 0.25, "generationTokens": 0})
+
+    def test_invalid_optional_metrics_are_omitted_without_losing_text(self):
+        invalid = [(math.nan, math.nan), (math.inf, math.inf), (-1, -1), (True, True), ("1", "1"), (None, None), (10**400, 10**400), (0.1, 1.0)]
+        for seconds, tokens in invalid:
+            with self.subTest(seconds=seconds, tokens=tokens):
+                transcriber = FakeTranscriber()
+                transcriber.last_metrics = {"modelSeconds": seconds, "generationTokens": tokens}
+                _, out, _ = self.run_stream([self.request()], transcriber)
+                self.assertEqual(out[1]["text"], "유튜브 재생해줘.")
+                self.assertNotIn("generationTokens", out[1])
+                if seconds != 0.1:
+                    self.assertNotIn("modelSeconds", out[1])
+
+    def test_silent_request_does_not_repeat_previous_model_metrics(self):
+        transcriber = FakeTranscriber()
+        transcriber.last_metrics = {"modelSeconds": 0.25, "generationTokens": 7}
+        zero = base64.b64encode(b"\0" * 16000 * 4).decode()
+        _, out, _ = self.run_stream([self.request(), self.request(audio=zero)], transcriber)
+        self.assertEqual(out[-1], {"type": "result", "id": "request-1", "text": ""})
 
     def test_rejects_nonfinite_pcm(self):
         invalid = []
@@ -154,6 +192,29 @@ class CohereWorkerTests(unittest.TestCase):
         self.assertEqual(backend.transcribe(array.array("f", [0.1] * 3200), "ko"), "결과")
         self.assertEqual(backend.model.kwargs, {"language": "ko", "transcript_mode": "verbatim", "word_timestamps": False, "max_tokens": 256})
         self.assertEqual(backend.mx.syncs, 2)
+
+    def test_model_adapter_passes_custom_budget_and_records_empty_result_metrics(self):
+        class MX:
+            def synchronize(self): pass
+        class Model:
+            def generate(self, audio, **kwargs):
+                self.kwargs = kwargs
+                return type("Result", (), {"text": "", "generation_tokens": 3})()
+        backend = self.worker.LocalCohere.__new__(self.worker.LocalCohere)
+        backend.mx = MX()
+        backend.model = Model()
+        backend.np = type("NP", (), {"asarray": staticmethod(lambda x, dtype: x), "float32": "float32"})()
+        self.assertEqual(backend.transcribe(array.array("f", [0.1] * 3200), "ko", max_tokens=64), "")
+        self.assertEqual(backend.model.kwargs["max_tokens"], 64)
+        self.assertEqual(backend.last_metrics["generationTokens"], 3)
+        self.assertTrue(math.isfinite(backend.last_metrics["modelSeconds"]))
+        self.assertGreaterEqual(backend.last_metrics["modelSeconds"], 0)
+        def fail(audio, **kwargs):
+            raise RuntimeError("model failed")
+        backend.model.generate = fail
+        with self.assertRaisesRegex(RuntimeError, "model failed"):
+            backend.transcribe(array.array("f", [0.1] * 3200), "ko", max_tokens=64)
+        self.assertNotIn("generationTokens", backend.last_metrics)
 
     def test_malformed_runtime_metadata_points_to_setup_without_importing_mlx(self):
         with tempfile.TemporaryDirectory() as directory:

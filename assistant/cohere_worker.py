@@ -3,6 +3,7 @@
 stdin requests contain base64 little-endian float32, mono 16 kHz PCM. Finite
 capture peaks are clamped to [-1, 1]; NaN and infinity are rejected. stdout
 is reserved for protocol records; imports and model output go to stderr.
+Optional maxTokens is an integer 1..256 (default 256).
 Prepare the pinned local runtime with scripts/setup-cohere.sh before launch.
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 
 MODEL_ID = "mlx-community/cohere-transcribe-2.0-bf16"
 MODEL_REVISION = "238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"
@@ -50,6 +52,9 @@ def _request(payload):
     language = payload.get("language")
     if not isinstance(language, str) or language not in LANGUAGES:
         raise ValueError("unsupported language")
+    max_tokens = payload.get("maxTokens", 256)
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 256:
+        raise ValueError("maxTokens must be an integer from 1 to 256")
     audio = payload.get("audio")
     if not isinstance(audio, str) or len(audio) > MAX_AUDIO_CHARACTERS:
         raise ValueError("audio must be base64 float32 PCM of at most 30 seconds")
@@ -78,7 +83,27 @@ def _request(payload):
     if clipped and not _NORMALIZATION_REPORTED:
         print(f"Cohere PCM: normalized clipped={clipped}/{len(samples)} peak={peak:.6g}", file=sys.stderr, flush=True)
         _NORMALIZATION_REPORTED = True
-    return request_id, samples, language
+    return request_id, samples, language, max_tokens
+
+
+
+def _metrics(transcriber):
+    metrics = getattr(transcriber, "last_metrics", None)
+    if not isinstance(metrics, dict):
+        return {}
+    result = {}
+    seconds = metrics.get("modelSeconds")
+    if type(seconds) in (int, float):
+        try:
+            seconds = float(seconds)
+            if math.isfinite(seconds) and seconds >= 0:
+                result["modelSeconds"] = seconds
+        except OverflowError:
+            pass
+    tokens = metrics.get("generationTokens")
+    if type(tokens) is int and 0 <= tokens <= sys.maxsize:
+        result["generationTokens"] = tokens
+    return result
 
 
 def run_worker(transcriber, source, output):
@@ -111,14 +136,17 @@ def run_worker(transcriber, source, output):
                 candidate = payload.get("id")
                 if isinstance(candidate, str) and 0 < len(candidate) <= 128:
                     request_id = candidate
-            request_id, samples, language = _request(payload)
+            request_id, samples, language, max_tokens = _request(payload)
             # Do not ask a generative recognizer to invent words from silence or clicks.
             quiet = len(samples) < SAMPLE_RATE // 10 or sum(sample * sample for sample in samples) < len(samples) * 1e-8
             with contextlib.redirect_stdout(sys.stderr):
-                text = "" if quiet else transcriber.transcribe(samples, language)
+                text = "" if quiet else transcriber.transcribe(samples, language, max_tokens=max_tokens)
             if not isinstance(text, str):
                 raise TypeError("model returned a non-string transcript")
-            _emit(output, {"type": "result", "id": request_id, "text": text})
+            result = {"type": "result", "id": request_id, "text": text}
+            if not quiet:
+                result.update(_metrics(transcriber))
+            _emit(output, result)
         except Exception as error:
             _emit(output, {"type": "error", "id": request_id, "error": _error(error)})
 
@@ -144,6 +172,8 @@ class LocalCohere:
         self._generate(array.array("f", [0.0]) * SAMPLE_RATE, "ko", max_tokens=32)
 
     def _generate(self, samples, language, *, max_tokens):
+        self.last_metrics = {}
+        started = time.perf_counter()
         self.mx.synchronize()
         try:
             result = self.model.generate(
@@ -151,12 +181,15 @@ class LocalCohere:
                 language=language, transcript_mode="verbatim",
                 word_timestamps=False, max_tokens=max_tokens,
             )
-            return str(result.text)
+            text = str(result.text)
         finally:
             self.mx.synchronize()
+            self.last_metrics["modelSeconds"] = time.perf_counter() - started
+        self.last_metrics["generationTokens"] = getattr(result, "generation_tokens", None)
+        return text
 
-    def transcribe(self, samples, language):
-        return self._generate(samples, language, max_tokens=256)
+    def transcribe(self, samples, language, *, max_tokens=256):
+        return self._generate(samples, language, max_tokens=max_tokens)
 
 
 def _model_path(options):

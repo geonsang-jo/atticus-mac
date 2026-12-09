@@ -180,6 +180,77 @@ print(ended.trailing && delayedGate.accept(ended),!delayedGate.accept(ended))
 '''
         self.assertEqual(run_swift(self, native).splitlines(), ["true", "true true", "true true", "true true", "true", "true", "true true"])
 
+    def test_slow_wake_request_keeps_one_pending_ended_call_after_ring_eviction(self):
+        pcm = self.source.split("final class CoherePCM", 1)[1].split("final class WakeDiagnostics", 1)[0]
+        native = 'import Foundation\nimport AVFAudio\nfinal class CoherePCM' + pcm + '''
+let audio=CoherePCM(capacity:64000,threshold:0.0015)
+var pending=CoherePCM.PendingWake(),now=0.0,inFlight=true,requests=[[Float]]()
+func tick() {
+    pending.observe(audio.wakeSnapshot(now:now))
+    if !inFlight,let window=pending.take() { requests.append(window.samples);inFlight=true }
+}
+func append(_ value:Float,_ count:Int) {
+    for _ in 0..<count { now += 0.04;audio.append(Array(repeating:value,count:640),now:now);tick() }
+}
+append(0.003,25); _ = pending.take() // previous noise request is already in flight
+append(0,10);append(0.2,37);append(0,100)
+precondition(audio.snapshot().filter{$0==0.2}.isEmpty && audio.wakeSnapshot(now:now)==nil)
+precondition(requests.isEmpty && pending.window!.samples.count<=64000)
+inFlight=false;tick()
+precondition(requests.count==1 && requests[0].filter{$0==0.2}.count==37*640,"slow decode lost the intervening call")
+inFlight=false;tick();precondition(requests.count==1,"ended call was submitted twice")
+append(0.2,10);pending = .init() // cancellation discards the bounded pending slot and dedup state
+precondition(pending.take()==nil)
+let fresh=CoherePCM(capacity:64000,threshold:0.0015)
+fresh.append(Array(repeating:0.02,count:8000),now:100)
+pending.observe(fresh.wakeSnapshot(now:100));precondition(pending.take() != nil)
+pending.observe(fresh.wakeSnapshot(now:100));precondition(pending.take()==nil)
+fresh.append(Array(repeating:0,count:4000),now:100.25)
+pending.observe(fresh.wakeSnapshot(now:100.25));precondition(pending.take()!.trailing)
+pending.observe(fresh.wakeSnapshot(now:100.25));precondition(pending.take()==nil)
+print("bounded delayed wake, final context, dedup and cancellation checked")
+'''
+        self.assertIn("bounded delayed wake", run_swift(self, native))
+        wake = self.source.split("final class CohereWake {", 1)[1].split("// MARK: end Cohere", 1)[0]
+        self.assertLess(wake.index("pending.observe("), wake.index("self.request == nil"))
+        self.assertIn("pending = .init()", wake.split("func stop()", 1)[1].split("func start(", 1)[0])
+
+    def test_worker_token_budget_and_optional_result_metrics(self):
+        worker = self.source.split("final class CohereWorker", 1)[1].split("final class CoherePCM", 1)[0]
+        script = '''import json,sys
+print(json.dumps({"type":"ready","sampleRate":16000,"model":"mlx-community/cohere-transcribe-2.0-bf16","revision":"238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"}),flush=True)
+for index,line in enumerate(sys.stdin):
+ r=json.loads(line);assert r["maxTokens"]==(64 if index==0 else 256)
+ fields=[{"modelSeconds":.125,"generationTokens":8},{"modelSeconds":True,"generationTokens":1.5},{"modelSeconds":-1,"generationTokens":-1},{}][index]
+ print(json.dumps({"type":"result","id":r["id"],"text":"checked",**fields}),flush=True)
+'''
+        native = 'import Foundation\nlet dir="unused"\nfinal class CohereWorker' + worker + '''
+let worker=CohereWorker(makeProcess:{
+    let p=Process();p.executableURL=URL(fileURLWithPath:"/usr/bin/python3");p.arguments=["-u","-c",SCRIPT];return p
+},startupTimeout:2,requestTimeout:2)
+let end=Date().addingTimeInterval(5);var ready=false,done=0,errors=0
+_ = worker.warm { if case .success = $0 { ready=true } }
+while !ready && Date()<end { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+precondition(ready)
+for index in 0..<4 {
+    _ = worker.transcribe(Array(repeating:0.02,count:8000),maxTokens:index==0 ? 64:256) { result in
+        guard case .success = result else { preconditionFailure("request failed") }
+        if index==0 { precondition(worker.lastModelSeconds==0.125 && worker.lastGenerationTokens==8) }
+        else { precondition(worker.lastModelSeconds==nil && worker.lastGenerationTokens==nil,"invalid or stale metrics") }
+        done += 1
+    }
+    while done<=index && Date()<end { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+}
+for budget in [0,257] {
+    _ = worker.transcribe([0.02],maxTokens:budget) { if case .failure = $0 { errors += 1 } }
+}
+while errors<2 && Date()<end { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+precondition(done==4 && errors==2)
+worker.stop();print("token budget and optional finite metrics checked")
+'''
+        native = native.replace("SCRIPT", json.dumps(script))
+        self.assertIn("token budget and optional finite metrics checked", run_swift(self, native))
+
     def test_wake_snapshot_keeps_oldest_audio_time_across_capture_gap(self):
         classes = self.source.split("final class CoherePCM", 1)[1].split("final class CohereWake", 1)[0]
         native = "import Foundation\nimport AVFAudio\nfinal class CoherePCM" + classes + '''
