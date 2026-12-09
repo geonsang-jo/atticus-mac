@@ -123,8 +123,12 @@ precondition(launches == 2,"movement bypassed Plip classification")
         pen = swift[swift.index('final class DrawingPanel:'):swift.index('struct DrawingShape:')] + swift[begin:swift.index('\n}\n', begin) + 3] + swift_motion(swift)
         decision = swift[swift.index('    var talkMoved: Bool {'):swift.index('    func sampleTalkPointer()')]
         cancel = swift[swift.index('    func stopOfferInput()'):swift.index('        unwarm()', swift.index('    func stopOfferInput()'))]
+        # ASR cleanup is inert in this pointer fixture; Cohere lifecycle has its own tests.
         state = 'final class Engine { var stopped = false; func stop() { stopped = true } }\n' + \
-                'final class State { var talkReleased = false, talkPath: [[Double]] = [], text = ""; let talkPen = TalkPen(), engine = Engine()\n' + decision + cancel + '}\n}\n'
+                'final class CohereWorker { static let shared = CohereWorker(); func cancel(_ id: String?) {} }\n' + \
+                'struct CoherePCM { func reset() {} }\n' + \
+                'final class State { var talkReleased = false, talkPath: [[Double]] = [], text = ""; let talkPen = TalkPen(), engine = Engine()\n' + \
+                'var cohereRequest: String?, cohereListen = false; let cohereAudio = CoherePCM()\n' + decision + cancel + '}\n}\n'
         run_swift(self, 'import AppKit\nfunc applySharing(_ w: NSWindow) {}\n' + pen + state + '''
 _ = NSApplication.shared
 let pen = TalkPen()

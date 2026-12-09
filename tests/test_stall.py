@@ -12,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class StallTests(unittest.TestCase):
     def test_cancelled_partials_then_release_tail_still_sends_final_request(self):
         source = (ROOT / 'Atticus.swift').read_text()
-        drop = source[source.index('    func dropAhead()'):source.index('    func stop()', source.index('    func dropAhead()'))]
+        # Extract only this method: the next method may be another ASR engine's stop path.
+        begin = source.index('    func dropAhead()')
+        drop = source[begin:source.index('\n    }\n', begin) + len('\n    }\n')]
         finish = source[source.index('    func finish() {', source.index('    func typed(')):source.index('    // atticus.py --wait,')]
         exited = next(line.strip() for line in source.splitlines() if 'if !self.ahead.isEmpty { self.proc = nil;' in line)
         result = run_swift(self, r'''import Foundation

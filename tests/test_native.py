@@ -640,7 +640,7 @@ print("drawing reply input modes ok")
         source = (ROOT / 'Atticus.swift').read_text()
         app = source.index('final class App')
         start = source[source.index('    func start(dictate: Bool,', app):source.index('    func heard(', app)]
-        take = start.index('if !quiet && !dictate && !replying && !clickTalk && Prefs.bool("typeRight") {')
+        take = start.index('if !cohere && !quiet && !dictate && !replying && !clickTalk && Prefs.bool("typeRight") {')
         self.assertLess(start.index('No microphone is available'), take)   # only once listening can really start
         self.assertLess(take, start.index('talkPen.start()'))
         self.assertIn('keysHeld = keysHeld || !panel.isKeyWindow', start[take:])

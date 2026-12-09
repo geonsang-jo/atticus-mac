@@ -27,6 +27,14 @@ _SELECTION_TTL = 120
 _PAGE_SIZE = 8
 _MAX_OPTIONS = 40
 _MAX_STATE_SIZE = 262_144
+_MAX_RECEIPT_SIZE = 262_144
+_RECEIPT_PREFIX = "ATTICUS_MEDIA_RECEIPT_V1 "
+_TRANSPORT_NOTICES = frozenset({
+    "[system] last tab detached from this session; the original browser tab remains open and is still "
+    "listed in `listBrowserTabs()`, so attaching and closing it again only detaches it again. "
+    "`page` is now null. call openTab(url) to open a new one.",
+    "[system] no current open tabs in this session.",
+})
 _PAGE_MOVES = {"다음 목록": 1, "이전 목록": -1}
 _UNVERIFIED = "Aside에서 유튜브 동작을 확인할 수 없어요."
 _PLAYER_UNAVAILABLE = "유튜브 플레이어 상태를 확인할 수 없어요."
@@ -390,23 +398,71 @@ def _write_json(path, state):
         Path(name).unlink(missing_ok=True)
 
 
-def _receipt(stdout):
-    result = json.loads(stdout)
-    if not isinstance(result, dict):
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate media transport JSON key")
+        result[key] = value
+    return result
+
+
+def _transport_failed(result):
+    return result.get("error") is not None or result.get("isError", False) is not False
+
+
+def _receipt_object(result):
+    if not isinstance(result, dict) or set(result) != {"atticusMedia"}:
         return None
-    if "run" in result:
-        run = result["run"]
-        if not isinstance(run, dict) or run.get("error") is not None:
+    receipt = result["atticusMedia"]
+    if not isinstance(receipt, dict) or receipt.get("isError", False) is not False:
+        return None
+    if receipt.get("ok") is True and receipt.get("error") is not None:
+        return None
+    return receipt
+
+
+def _receipt(stdout):
+    if not isinstance(stdout, str) or len(stdout) > _MAX_RECEIPT_SIZE:
+        return None
+    try:
+        result = json.loads(stdout, object_pairs_hook=_unique_json_object)
+        if not isinstance(result, dict) or _transport_failed(result):
             return None
-        content = run.get("content")
-        if not isinstance(content, list) or len(content) != 1:
+        if "run" in result:
+            if "content" in result or "atticusMedia" in result:
+                return None
+            result = result["run"]
+            if not isinstance(result, dict) or _transport_failed(result) or "atticusMedia" in result:
+                return None
+        elif "content" not in result:
+            return _receipt_object(result)
+        if "atticusMedia" in result:
             return None
-        line = content[0]
-        if not isinstance(line, dict) or line.get("type") != "text":
+        content = result.get("content")
+        if not isinstance(content, list) or not content:
             return None
-        result = json.loads(line.get("text", ""))
-    receipt = result.get("atticusMedia") if isinstance(result, dict) else None
-    return receipt if isinstance(receipt, dict) else None
+        receipts = []
+        for item in content:
+            if (not isinstance(item, dict) or _transport_failed(item)
+                    or item.get("type") != "text" or not isinstance(item.get("text"), str)):
+                return None
+            for line in item["text"].splitlines():
+                line = line.strip()
+                if not line or line in _TRANSPORT_NOTICES:
+                    continue
+                if line.startswith(_RECEIPT_PREFIX):
+                    line = line[len(_RECEIPT_PREFIX):]
+                # Legacy single JSON receipts remain readable. Every other line
+                # must be one of the known notices above; never scrape a JSON
+                # object from arbitrary console text or choose among receipts.
+                receipt = _receipt_object(json.loads(line, object_pairs_hook=_unique_json_object))
+                if receipt is None or receipts:
+                    return None
+                receipts.append(receipt)
+        return receipts[0] if receipts else None
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 class AsideMedia:
@@ -431,7 +487,7 @@ class AsideMedia:
                 ["aside", "repl", "--json", script], capture_output=True, encoding="utf-8",
                 timeout=12, check=False,
             )
-            if process.returncode or not isinstance(process.stdout, str) or len(process.stdout) > 262_144:
+            if process.returncode or not isinstance(process.stdout, str) or len(process.stdout) > _MAX_RECEIPT_SIZE:
                 return None
             receipt = _receipt(process.stdout)
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):

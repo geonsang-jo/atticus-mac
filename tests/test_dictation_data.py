@@ -205,7 +205,7 @@ print("learned fixes ok")
         self.assertLess(finish.index('captureDictationSelection(retry: true)'), finish.index('let spoken ='))
         start = source[source.index('    func start(dictate: Bool, quiet: Bool = false)'):source.index('    func heard(')]
         self.assertLess(start.index('let micless = needs.contains(where:'), start.index('captureDictationSelection()'))
-        self.assertIn('let typeOnly = micless && !dictate && ', start)   # dictation never takes the no-voice typed path
+        self.assertIn('let typeOnly = !cohere && micless && !dictate && ', start)   # dictation and Cohere never take the no-voice typed path
         gate = start[start.index('        if micless && !typeOnly {'):start.index('captureDictationSelection()')]
         self.assertIn('voicePermissions(needs, dictate: dictate, quiet: quiet); return\n        }', gate)
         self.assertIn('dictate ? ["accessibility"] : []', start)

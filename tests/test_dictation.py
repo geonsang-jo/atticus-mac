@@ -405,10 +405,10 @@ print("single delivery fallback ok")
         # Oct 28, 2026: AnalyzerInput traps inside Speech.framework on a plain 16 kHz Float32 buffer, so Whisper gets raw samples.
         source = (ROOT / 'Atticus.swift').read_text()
         start = source[source.index('    func start(dictate: Bool'):source.index('    func heard(')]
-        self.assertIn('dictate || Prefs.str("speechModel") == "whisper" ? [] : ["speech"]', start)
+        self.assertIn('dictate || Prefs.str("speechModel") == "whisper" || cohere ? [] : ["speech"]', start)
         self.assertLess(start.index('guard !whisper || Whisper.shared.ready'), start.index('listenID += 1'))
-        self.assertIn('if whisper { pcm.append(out) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: out)) }', start)
-        self.assertIn('if whisper { pcm.append(buf) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: buf)) }', start)
+        self.assertIn('else if whisper { pcm.append(out) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: out)) }', start)
+        self.assertIn('else if whisper { pcm.append(buf) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: buf)) }', start)
         self.assertIn('if whisper { whisperTick(listeningID) }', start)   # live words, and long segments close on a pause
         prepare = source[source.index('    func prepareSpeech()'):source.index('    var text =')]
         self.assertLess(prepare.index('Whisper.shared.warm(); return'), prepare.index('AssetInventory'))

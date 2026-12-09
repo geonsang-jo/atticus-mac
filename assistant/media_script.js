@@ -217,4 +217,4 @@ try {
 } catch {
     result = {ok: false, error: "browser"};
 }
-console.log(JSON.stringify({atticusMedia: {op: request.op, ...result}}));
+console.log("ATTICUS_MEDIA_RECEIPT_V1 " + JSON.stringify({atticusMedia: {op: request.op, ...result}}));

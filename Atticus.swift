@@ -626,6 +626,249 @@ final class Whisper: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     }
 }
 // MARK: end Whisper
+
+// MARK: Cohere
+// One local model process, one request in flight. All state below is owned by the main queue.
+final class CohereWorker {
+    static let shared = CohereWorker()
+    static let model = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+    static let revision = "a672c2ff33b580749bd81473b4526a1a0b021e9f"
+    struct Failed: LocalizedError { let errorDescription: String?; init(_ message: String) { errorDescription = message } }
+    private struct Request {
+        let id: String, body: Data, done: (Result<String, Error>) -> Void
+        var cancelled = false
+    }
+    private let makeProcess: () throws -> Process, startupTimeout: Double, requestTimeout: Double
+    private let writes = DispatchQueue(label: "atticus.cohere.stdin")
+    private var process: Process?, input: FileHandle?, output: FileHandle?, buffer = Data()
+    private var waiters: [UUID: (Result<Void, Error>) -> Void] = [:], requests: [Request] = [], active: Request?
+    private var deadline: DispatchWorkItem?, deadlineID = UUID(), generation = 0, observer: NSObjectProtocol?
+    private(set) var isReady = false
+    private(set) var status = "Cohere 음성 모델 준비 중"
+    init(makeProcess: @escaping () throws -> Process = CohereWorker.makeLocalProcess,
+         startupTimeout: Double = 120, requestTimeout: Double = 30) {
+        self.makeProcess = makeProcess; self.startupTimeout = startupTimeout; self.requestTimeout = requestTimeout
+        observer = NotificationCenter.default.addObserver(forName: Notification.Name("NSApplicationWillTerminateNotification"), object: nil, queue: .main) { [weak self] _ in self?.stop() }
+    }
+    static func makeLocalProcess() throws -> Process {
+        let root = ProcessInfo.processInfo.environment["ATTICUS_COHERE_DIR"] ?? NSString(string: "~/.config/atticus/cohere").expandingTildeInPath
+        let python = root + "/.venv/bin/python", script = dir + "/assistant/cohere_worker.py"
+        guard FileManager.default.isExecutableFile(atPath: python), FileManager.default.fileExists(atPath: script) else {
+            throw Failed("Cohere 실행 환경이 없습니다. 로컬 음성 모델 설치를 완료해 주세요.")
+        }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // A crash or force quit closes stdin; the wrapper also watches our PID and reaps its own child.
+        p.arguments = ["-c", """
+            "$0" "$1" <&0 & c=$!
+            cleanup() { kill "$c" 2>/dev/null; sleep 1; kill -KILL "$c" 2>/dev/null; }
+            trap 'cleanup; exit 0' TERM INT
+            while kill -0 \(getpid()) 2>/dev/null && kill -0 "$c" 2>/dev/null; do sleep 1 & wait $!; done
+            cleanup
+            wait "$c"
+            """, python, script]
+        return p
+    }
+    @discardableResult func warm(_ done: @escaping (Result<Void, Error>) -> Void) -> UUID {
+        let id = UUID()
+        if isReady { DispatchQueue.main.async { done(.success(())) }; return id }
+        waiters[id] = done
+        guard process == nil else { return id }
+        do {
+            let p = try makeProcess(), incoming = Pipe(), outgoing = Pipe()
+            p.standardInput = incoming; p.standardOutput = outgoing; p.standardError = FileHandle.standardError
+            _ = fcntl(incoming.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            generation += 1; let g = generation
+            process = p; input = incoming.fileHandleForWriting; output = outgoing.fileHandleForReading; buffer = Data()
+            status = "Cohere 로컬 음성 모델 로딩·예열 중"
+            outgoing.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == g else { return }
+                    if data.isEmpty { self.fail("Cohere 음성 프로세스 연결이 끊겼습니다."); return }
+                    self.receive(data)
+                }
+            }
+            p.terminationHandler = { [weak self] _ in DispatchQueue.main.async {
+                guard let self, self.generation == g else { return }
+                self.fail("Cohere 음성 프로세스가 종료되었습니다.")
+            } }
+            try p.run()
+            armTimeout(startupTimeout, message: "Cohere 음성 모델 준비 시간이 초과되었습니다.")
+        } catch { fail(error.localizedDescription) }
+        return id
+    }
+    func cancelWarm(_ id: UUID?) { if let id { waiters.removeValue(forKey: id) } }
+    @discardableResult func transcribe(_ pcm: [Float], language: String = "ko", done: @escaping (Result<String, Error>) -> Void) -> String {
+        let id = UUID().uuidString
+        guard isReady else { DispatchQueue.main.async { done(.failure(Failed(self.status))) }; return id }
+        guard !pcm.isEmpty, pcm.count <= 480000, pcm.allSatisfy(\.isFinite) else {
+            DispatchQueue.main.async { done(.failure(Failed("Cohere 오디오 길이 또는 형식이 올바르지 않습니다."))) }; return id
+        }
+        var bytes = Data(capacity: pcm.count * 4)
+        for sample in pcm { var value = sample.bitPattern.littleEndian; withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) } }
+        do {
+            var body = try JSONSerialization.data(withJSONObject: ["id": id, "audio": bytes.base64EncodedString(), "sampleRate": 16000, "language": language])
+            body.append(10); requests.append(Request(id: id, body: body, done: done)); pump()
+        } catch { DispatchQueue.main.async { done(.failure(error)) } }
+        return id
+    }
+    func cancel(_ id: String?) {
+        guard let id else { return }
+        requests.removeAll { $0.id == id }
+        if active?.id == id { active?.cancelled = true }
+    }
+    private func pump() {
+        guard isReady, active == nil, !requests.isEmpty, let input else { return }
+        let next = requests.removeFirst(); active = next; let g = generation
+        armTimeout(requestTimeout, message: "Cohere 음성 인식 응답 시간이 초과되었습니다.")
+        writes.async { [weak self] in
+            do { try input.write(contentsOf: next.body) }
+            catch { DispatchQueue.main.async { if self?.generation == g { self?.fail("Cohere 음성 요청 전송 실패") } } }
+        }
+    }
+    private func receive(_ data: Data) {
+        buffer.append(data)
+        guard buffer.count <= 4_000_000 else { fail("Cohere 음성 응답이 너무 큽니다."); return }
+        while let end = buffer.firstIndex(of: 10) {
+            let line = Data(buffer.prefix(upTo: end)); buffer.removeSubrange(...end)
+            guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], let type = event["type"] as? String else {
+                fail("Cohere 음성 응답 형식 오류"); return
+            }
+            if type == "ready" {
+                guard !isReady, event["sampleRate"] as? Int == 16000,
+                      event["model"] as? String == Self.model, event["revision"] as? String == Self.revision else {
+                    fail("Cohere 모델·revision 또는 오디오 형식이 일치하지 않습니다."); return
+                }
+                deadline?.cancel(); deadlineID = UUID(); isReady = true; status = "Cohere 음성 모델 준비 완료"
+                let callbacks = Array(waiters.values); waiters.removeAll(); callbacks.forEach { $0(.success(())) }; pump()
+            } else if type == "error", event["id"] == nil || event["id"] is NSNull {
+                fail("Cohere · " + (event["error"] as? String ?? "모델 준비 실패")); return
+            } else if let request = active, event["id"] as? String == request.id {
+                guard type == "result" || type == "error" else { fail("Cohere 음성 응답 종류 오류"); return }
+                active = nil; deadline?.cancel(); deadlineID = UUID()
+                if !request.cancelled {
+                    if type == "result", let text = event["text"] as? String { request.done(.success(text.trimmingCharacters(in: .whitespacesAndNewlines))) }
+                    else { request.done(.failure(Failed(event["error"] as? String ?? "Cohere 음성 인식 실패"))) }
+                }
+                pump()
+            }   // Unknown IDs belong to a cancelled or older request, never to the current turn.
+        }
+    }
+    private func armTimeout(_ seconds: Double, message: String) {
+        deadline?.cancel(); let g = generation, token = UUID(); deadlineID = token
+        let item = DispatchWorkItem { [weak self] in if self?.generation == g && self?.deadlineID == token { self?.fail(message) } }
+        deadline = item; DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+    private func fail(_ message: String) {
+        let callbacks = Array(waiters.values), current = active, queued = requests
+        waiters.removeAll(); active = nil; requests.removeAll(); reset(); status = message
+        let error = Failed(message); callbacks.forEach { $0(.failure(error)) }
+        if let current, !current.cancelled { current.done(.failure(error)) }
+        queued.filter { !$0.cancelled }.forEach { $0.done(.failure(error)) }
+    }
+    private func reset() {
+        generation += 1; deadline?.cancel(); deadlineID = UUID(); deadline = nil; isReady = false
+        output?.readabilityHandler = nil; try? input?.close(); try? output?.close(); input = nil; output = nil; buffer = Data()
+        let p = process; process = nil; p?.terminationHandler = nil
+        if p?.isRunning == true { p?.terminate() }
+    }
+    func stop() { fail("Cohere 음성 인식이 중지되었습니다.") }
+}
+
+// Only 16 kHz mono Float32 crosses the model boundary. The lock also owns the converter.
+final class CoherePCM: @unchecked Sendable {
+    private let lock = NSLock(), capacity: Int, threshold: Float
+    private var samples: [Float] = [], converter: AVAudioConverter?
+    private var lastVoice: TimeInterval?, lastBuffer: TimeInterval?, voiced = 0
+    private var acceptAfter = -Double.infinity
+    init(capacity: Int, threshold: Float = 0.004) { self.capacity = capacity; self.threshold = threshold }
+    func reset() { lock.withLock { samples = []; lastVoice = nil; lastBuffer = nil; voiced = 0; converter = nil; acceptAfter = -Double.infinity } }
+    func ignoreBefore(_ time: TimeInterval) { lock.withLock { acceptAfter = time; samples = []; lastVoice = nil; voiced = 0 } }
+    func append(_ buffer: AVAudioPCMBuffer) {
+        let target = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        lock.lock(); defer { lock.unlock() }
+        let pcm: AVAudioPCMBuffer
+        if buffer.format == target { pcm = buffer }
+        else {
+            if converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: target) }
+            guard let converter, let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate)) + 1) else { return }
+            var given = false, error: NSError?
+            converter.convert(to: out, error: &error) { _, state in
+                if given { state.pointee = .noDataNow; return nil }; given = true; state.pointee = .haveData; return buffer
+            }
+            guard error == nil else { return }; pcm = out
+        }
+        guard let channel = pcm.floatChannelData?[0], pcm.frameLength > 0 else { return }
+        add(Array(UnsafeBufferPointer(start: channel, count: Int(pcm.frameLength))), now: ProcessInfo.processInfo.systemUptime)
+    }
+    func append(_ values: [Float], now: TimeInterval = ProcessInfo.processInfo.systemUptime) { lock.withLock { add(values, now: now) } }
+    private func add(_ values: [Float], now: TimeInterval) {
+        guard !values.isEmpty else { return }
+        lastBuffer = now
+        guard now >= acceptAfter else { return }
+        samples.append(contentsOf: values); if samples.count > capacity { samples.removeFirst(samples.count - capacity) }
+        let power = values.reduce(Float(0)) { $0 + $1 * $1 } / Float(values.count)
+        if power >= threshold * threshold { lastVoice = now; voiced += values.count }
+    }
+    var hasVoice: Bool { lock.withLock { voiced >= 1600 } }
+    var lastBufferTime: TimeInterval? { lock.withLock { lastBuffer } }
+    func snapshot() -> [Float] { lock.withLock { samples } }
+    func wakeWindow(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [Float]? {
+        lock.withLock {
+            guard voiced >= 1600, samples.count >= 8000, let lastVoice, now - lastVoice <= 1.2 else { return nil }
+            return samples
+        }
+    }
+    func shouldEndUtterance(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock { voiced >= 1600 && lastVoice.map { now - $0 >= 0.8 } == true }
+    }
+}
+
+final class CohereWake {
+    private let audio = CoherePCM(capacity: 64000, threshold: 0.0015), worker: CohereWorker
+    private var timer: Timer?, waiter: UUID?, request: String?, generation = 0
+    private var expectedAudio: TimeInterval?, started = ProcessInfo.processInfo.systemUptime, lastAsked = -Double.infinity, readySent = false
+    var startupStatus: String? { readySent ? nil : worker.isReady ? "Cohere 호출어 마이크 연결 중" : worker.status }
+    init(worker: CohereWorker = .shared) { self.worker = worker }
+    func stallReason() -> String? {
+        if readySent && !worker.isReady { return worker.status }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let expectedAudio, now - (audio.lastBufferTime ?? expectedAudio) > 8 { return "Cohere 마이크 입력이 끊겼습니다." }
+        return !readySent && now - started > 125 ? "Cohere 호출어 준비 시간 초과" : nil
+    }
+    func stop() {
+        generation += 1; timer?.invalidate(); timer = nil; worker.cancelWarm(waiter); worker.cancel(request)
+        waiter = nil; request = nil
+    }
+    func start(_ mic: Mic, device: AVCaptureDevice, locale: Locale, ready: @escaping () -> Void,
+               heard: @escaping (String) -> Void, failed: @escaping (String) -> Void) {
+        stop(); audio.reset(); readySent = false; expectedAudio = nil; started = ProcessInfo.processInfo.systemUptime; let g = generation
+        waiter = worker.warm { [weak self] result in
+            guard let self, self.generation == g else { return }
+            if case .failure(let error) = result { failed(error.localizedDescription); return }
+            self.expectedAudio = ProcessInfo.processInfo.systemUptime
+            mic.start(device, sampleRate: 16000, { [weak self] buffer in
+                self?.audio.append(buffer)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == g, !self.readySent, self.audio.lastBufferTime != nil else { return }
+                    self.readySent = true; ready()
+                }
+            }) { result in if case .failure(let error) = result { failed(error.localizedDescription) } }
+            self.timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                guard let self, self.generation == g, self.readySent, self.request == nil else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - self.lastAsked >= 0.8, let pcm = self.audio.wakeWindow(now: now) else { return }
+                self.lastAsked = now
+                self.request = self.worker.transcribe(pcm, language: locale.language.languageCode?.identifier ?? "ko") { [weak self] result in
+                    guard let self, self.generation == g else { return }
+                    self.request = nil
+                    switch result { case .success(let text): if !text.isEmpty { heard(text) }; case .failure(let error): failed(error.localizedDescription) }
+                }
+            }
+        }
+    }
+}
+// MARK: end Cohere
 func microphoneChoices() -> [[String: String]] { microphones().map { ["uid": $0.uid, "name": $0.name] } }
 
 struct AudioVolumeSnapshot: Codable, Equatable {
@@ -3032,6 +3275,7 @@ enum Motion {
 // A wake session owns one on-device analyzer and one bounded input stream. The
 // app checks the generation on every event before allowing a request to start.
 final class WakeSpeech {
+    private var cohere: CohereWake?
     private var setup: Task<Void, Never>?, reader: Task<Void, Never>?
     private var analyzer: SpeechAnalyzer?, input: AsyncStream<AnalyzerInput>.Continuation?
     private let clock = NSLock()
@@ -3053,10 +3297,12 @@ final class WakeSpeech {
     }
     private var startup = StartupDeadline()
     var startupStatus: String? {
+        if let cohere { return cohere.startupStatus }
         guard clock.withLock({ audioExpectedSince == nil }) else { return nil }
         return startup.download == nil ? "온디바이스 호출어 모델 준비 중" : "호출어 모델 다운로드 중"
     }
     func stallReason() -> String? {
+        if let cohere { return cohere.stallReason() }
         let now = ProcessInfo.processInfo.systemUptime
         if let audio = clock.withLock({ audioExpectedSince }) {
             return now - audio > 8 ? "마이크 입력이 끊겼습니다. 다시 연결 중" : nil
@@ -3064,12 +3310,18 @@ final class WakeSpeech {
         return startup.timeout(at: now)
     }
     func stop() {
+        cohere?.stop(); cohere = nil
         setup?.cancel(); reader?.cancel(); input?.finish()
         if let download = startup.download, download.isCancellable { download.cancel() }
         if let analyzer { Task { await analyzer.cancelAndFinishNow() } }
     }
     func start(_ mic: Mic, device: AVCaptureDevice, locale: Locale, phrase: String,
                ready: @escaping () -> Void, heard: @escaping (String) -> Void, failed: @escaping (String) -> Void) {
+        if Prefs.str("speechModel") == "cohere" {
+            let session = CohereWake(); cohere = session
+            session.start(mic, device: device, locale: locale, ready: ready, heard: heard, failed: failed)
+            return
+        }
         setup = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -3199,7 +3451,7 @@ final class App: NSObject, WKScriptMessageHandler {
             ("잠자기 중", wakeSleeping), ("화면 잠김", wakeLocked || wakeInactive),
             ("설정 완료 후 대기", !UserDefaults.standard.bool(forKey: "onboarded") && !onboarding.wakeTrial && !onboarding.setupClosed),
             ("마이크 권한 필요", AVCaptureDevice.authorizationStatus(for: .audio) != .authorized),
-            ("음성 인식 권한 필요", SFSpeechRecognizer.authorizationStatus() != .authorized),
+            ("음성 인식 권한 필요", Prefs.str("speechModel") != "cohere" && SFSpeechRecognizer.authorizationStatus() != .authorized),
             ("회의 녹음 중", meeting.running), ("요청 듣는 중", engine.isRunning || dictating || releasePending),
             ("단축키 입력 중", shortcutDown || dictateShortcutDown),
             ("답변 읽는 중", voice?.isRunning == true || drawing.voice?.isRunning == true),
@@ -3256,7 +3508,7 @@ final class App: NSObject, WKScriptMessageHandler {
     func wakeTick() {
         guard recordingRouteIsCurrent() else { return }
         if let notice = wakePermissionNoticeID, notice != voicePermissionID || !Prefs.bool("wakeWord") ||
-            (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && SFSpeechRecognizer.authorizationStatus() == .authorized) {
+            (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && (Prefs.str("speechModel") == "cohere" || SFSpeechRecognizer.authorizationStatus() == .authorized)) {
             wakePermissionNoticeID = nil
             if notice == voicePermissionID {
                 voicePermissionAction = nil; voicePermissionPending = false; pinned = false; js("permission", nil)
@@ -3313,7 +3565,7 @@ final class App: NSObject, WKScriptMessageHandler {
         let finish: () -> Void = { [weak self] in DispatchQueue.main.async { [weak self] in
             guard let self, wakePermissionID == id, Prefs.bool("wakeWord") else { return }
             let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-            let speech = SFSpeechRecognizer.authorizationStatus() == .authorized
+            let speech = Prefs.str("speechModel") == "cohere" || SFSpeechRecognizer.authorizationStatus() == .authorized
             if !mic || !speech {
                 wakePermissionNoticeID = voicePermissionID
                 missingVoicePermission(mic ? "speech" : "microphone") { [weak self] in self?.enableWakeWord(settings: true) }
@@ -3324,12 +3576,15 @@ final class App: NSObject, WKScriptMessageHandler {
         let current = { [weak self] in self?.wakePermissionID == id && Prefs.bool("wakeWord") }
         onboarding.request("microphone", settingsOnRefusal: settings, current: current) { mic in
             guard mic else { finish(); return }
+            if Prefs.str("speechModel") == "cohere" { finish(); return }
             onboarding.request("speech", settingsOnRefusal: settings, current: current) { _ in finish() }
         }
     }
     // Whisper: the mic fills whisperAudio; the listen timer re-transcribes it about every 0.6 s for live words, and a segment
     // closes on a pause after 25 s (hard at 30 s) so each pass stays short. Final passes queue on whisperChain, in order.
     let whisperAudio = WhisperAudio()
+    var cohereAudio = CoherePCM(capacity: 480000)
+    var cohereListen = false, cohereRequest: String?
     var whisperListen = false, whisperBusy = false, whisperReleasing = false, whisperAsk = 0, whisperSent = 0.0, whisperQueued = 0.0, whisperPrompt = ""
     var whisperAsked = Date.distantPast, whisperVoice = Date.distantPast, whisperChain: Task<Void, Never>?
     // Settings → Speech model: Apple's newer SpeechTranscriber, or the Dictation model the keyboard mic uses.
@@ -3344,6 +3599,14 @@ final class App: NSObject, WKScriptMessageHandler {
             : SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
     }
     func prepareSpeech() {   // make sure the speech model is installed, and learn its audio format
+        if Prefs.str("speechModel") == "cohere" {
+            Whisper.shared.stop(); speechIssue = CohereWorker.shared.status
+            CohereWorker.shared.warm { [weak self] result in
+                guard let self, Prefs.str("speechModel") == "cohere" else { return }
+                switch result { case .success: speechIssue = nil; case .failure(let error): speechIssue = error.localizedDescription }
+            }
+            return
+        }
         if Prefs.str("speechModel") == "whisper" { Whisper.shared.warm(); return }   // local whisper-server: no Apple asset; start() records 16 kHz mono for it
         Whisper.shared.stop()
         guard !preparingSpeech else { return }
@@ -4201,6 +4464,7 @@ final class App: NSObject, WKScriptMessageHandler {
 
     func hush() { hush(keepReply: false) }
     func hush(keepReply: Bool, keepWarm: Bool = false) {   // stop listening, drop what was heard, say nothing; a drawing stays until Esc, its ✕ or close
+        CohereWorker.shared.cancel(cohereRequest); cohereRequest = nil; cohereListen = false; cohereAudio.reset()
         dismissUpgrade()
         voicePermissionID += 1; voicePermissionPending = false; voicePermissionAction = nil; js("permission", nil)
         handsFree = false
@@ -4242,6 +4506,7 @@ final class App: NSObject, WKScriptMessageHandler {
     }
 
     func stopOfferInput() {
+        CohereWorker.shared.cancel(cohereRequest); cohereRequest = nil; cohereListen = false; cohereAudio.reset()
         talkPen.stop()
         engine.stop()
         unwarm()
@@ -4316,8 +4581,8 @@ final class App: NSObject, WKScriptMessageHandler {
         stopWake()
         shortcutDown = false; dictateShortcutDown = false
         dictateTap?.cancel(); dictateTap = nil
-        let transient = engine.isRunning || dictating || drawing.active || drawing.hasInput
-        if engine.isRunning || dictating { hush() }
+        let transient = engine.isRunning || releasePending || dictating || drawing.active || drawing.hasInput
+        if engine.isRunning || releasePending || dictating { hush() }
         if drawing.active || drawing.hasInput { drawing.clear() }
         quietAudio.end(immediate: true)
         if transient { gone() }
@@ -4601,9 +4866,10 @@ final class App: NSObject, WKScriptMessageHandler {
         dismissUpgrade()
         handsFreeIdle += 1
         stopWake()
-        let needs = (dictate ? ["accessibility"] : []) + ["microphone"] + (dictate || Prefs.str("speechModel") == "whisper" ? [] : ["speech"])
+        let cohere = Prefs.str("speechModel") == "cohere"
+        let needs = (dictate ? ["accessibility"] : []) + ["microphone"] + (dictate || Prefs.str("speechModel") == "whisper" || cohere ? [] : ["speech"])
         let micless = needs.contains(where: { Onboarding.permissionState($0) != 1 })
-        let typeOnly = micless && !dictate && !clickTalk && !quiet && !drawing.active && !(retryOffer && !askFile.isEmpty) && Prefs.bool("typeRight")   // no voice access: the shortcut still opens the box to type
+        let typeOnly = !cohere && micless && !dictate && !clickTalk && !quiet && !drawing.active && !(retryOffer && !askFile.isEmpty) && Prefs.bool("typeRight")   // no voice access: the shortcut still opens the box to type
         if micless && !typeOnly {
             guard !Prefs.bool("paused") else { return }
             voicePermissionTarget = NSWorkspace.shared.frontmostApplication
@@ -4662,7 +4928,11 @@ final class App: NSObject, WKScriptMessageHandler {
             show()
         }
         let whisper = Prefs.str("speechModel") == "whisper"   // runs on this Mac outside Apple's speech service: no Speech Recognition permission
-        if !whisper && speechFormat == nil {
+        if cohere && !CohereWorker.shared.isReady {
+            if replying { stopOfferInput() } else { hush() }
+            js("msg", CohereWorker.shared.status); hide(after: 6); prepareSpeech(); return
+        }
+        if !whisper && !cohere && speechFormat == nil {
             if replying { stopOfferInput() } else { hush() }
             js("msg", speechIssue ?? "요청 언어의 음성 모델을 준비 중입니다."); hide(after: 6)
             prepareSpeech(); return
@@ -4678,7 +4948,7 @@ final class App: NSObject, WKScriptMessageHandler {
                 : "No microphone is available. Connect one and try again.")
             hide(after: 6); return
         }
-        if !quiet && !dictate && !replying && !clickTalk && Prefs.bool("typeRight") {   // Type right away: keys go to the box's field; the first one typed ends listening
+        if !cohere && !quiet && !dictate && !replying && !clickTalk && Prefs.bool("typeRight") {   // Cohere voice requests never borrow keyboard focus.
             keysHeld = keysHeld || !panel.isKeyWindow   // keys the user gave the box by clicking in stay with it
             panel.makeKey(); panel.makeFirstResponder(web); js("keys", true)
         }
@@ -4688,16 +4958,18 @@ final class App: NSObject, WKScriptMessageHandler {
         listenID += 1; let listeningID = listenID; began = Date()   // key-down until the mic is ready; a release in that gap is a tap
         speechInputs = SpeechInputs(); speechText = [:]; speechSegment = 0; nextSpeechRollover = 50
         whisperListen = whisper; whisperBusy = false; whisperReleasing = false; whisperAsk += 1; whisperQueued = 0; whisperVoice = .distantPast; whisperAudio.reset()
-        if whisper {
+        cohereListen = cohere; cohereAudio = CoherePCM(capacity: 480000); cohereRequest = nil
+        if whisper || cohere {
             feed = nil; speechInputID = nil; analyzer = nil; reading = nil
-            beginWhisperSegment("")
+            if whisper { beginWhisperSegment("") }
         } else {
             let first = beginSpeechSegment("", listeningID: listeningID)
             feed = first.feed; speechInputID = first.inputID; analyzer = first.analyzer; reading = first.reading; activeSpeechSegment = first.segment
         }
-        let want = whisper ? AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)! : speechFormat ?? AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        let want = whisper || cohere ? AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)! : speechFormat ?? AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
         let trace = speechTrace
         let pcm = whisperAudio   // Whisper takes raw samples: AnalyzerInput traps on a plain 16 kHz Float32 buffer
+        let coherePCM = cohereAudio   // bind this generation: a late buffer cannot enter a later request
         var conv: AVAudioConverter?, convFrom: AVAudioFormat?
         var n = 0
         let onBuffer: (AVAudioPCMBuffer) -> Void = { [weak self] buf in
@@ -4709,9 +4981,9 @@ final class App: NSObject, WKScriptMessageHandler {
                     if given { status.pointee = .noDataNow; return nil }
                     given = true; status.pointee = .haveData; return buf
                 }
-                if whisper { pcm.append(out) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: out)) }
+                if cohere { coherePCM.append(out) } else if whisper { pcm.append(out) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: out)) }
             } else {
-                if whisper { pcm.append(buf) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: buf)) }
+                if cohere { coherePCM.append(buf) } else if whisper { pcm.append(buf) } else { self?.speechInputs?.yield(AnalyzerInput(buffer: buf)) }
             }
             n += 1
             guard n % 2 == 0, let ch = buf.floatChannelData?[0], buf.frameLength > 0 else { return }
@@ -4727,12 +4999,28 @@ final class App: NSObject, WKScriptMessageHandler {
             if case .failure(let error) = result { telemetry(["error", "native", "mic_start"]); if replying { stopOfferInput() } else { hush() }; js("msg", "Mic error: \(error.localizedDescription)"); hide(after: 3); return }
             guard recordingRouteIsCurrent() else { wakeTick(); return }
             if !quiet { cue("soundStart") }
+            if cohere, cueSound?.isPlaying == true {
+                coherePCM.ignoreBefore(ProcessInfo.processInfo.systemUptime + (cueSound?.duration ?? 0))
+            }
             began = Date()   // measure the limit from when the mic is ready
             Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] t in
                 guard let self, listenID == listeningID, engine.isRunning, !whisperReleasing else { return t.invalidate() }
                 guard recordingRouteIsCurrent() else { t.invalidate(); wakeTick(); return }
                 sampleTalkPointer()
                 let f = (dictating ? dictateHotkey() : hotkey()).flags, held = Date().timeIntervalSince(began)
+                if cohere {
+                    if held >= 8 && !cohereAudio.hasVoice {
+                        t.invalidate(); hush(); js("msg", "말소리를 듣지 못했습니다. 다시 호출해 주세요."); wakeTick(); return
+                    }
+                    if cohereAudio.lastBufferTime.map({ ProcessInfo.processInfo.systemUptime - $0 > 8 }) == true {
+                        t.invalidate(); hush(); js("msg", "마이크 입력이 끊겼습니다. 다시 호출해 주세요."); wakeTick(); return
+                    }
+                    if clickTalk && cohereAudio.shouldEndUtterance() || held >= 30 { t.invalidate(); stop(); return }
+                    if !toggleTalk && !clickTalk && !f.isEmpty && !NSEvent.modifierFlags.isSuperset(of: f) {
+                        if dictating { dictateShortcut(false) } else { t.invalidate(); stop() }
+                    }
+                    return
+                }
                 if clickTalk && text.isEmpty && held > 8 { t.invalidate(); if quietFollowUp { hush(); fadeIdleHandsFree(); return }; if offerText != nil { stopOfferInput(); return }; hush(); js("stopped", ""); return hide(after: 3) }   // nothing said: stop the mic quietly
                 if whisper && clickTalk && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && Date().timeIntervalSince(whisperVoice) >= 1.3 { t.invalidate(); return stop() }   // heard() is too late for the 1.3 s pause
                 if whisper { whisperTick(listeningID) }
@@ -4865,7 +5153,44 @@ final class App: NSObject, WKScriptMessageHandler {
         if !ahead.isEmpty { proc?.terminate(); proc = nil; ahead = ""; if engine.isRunning && !releasePending { busy = false } }
     }
 
+    func stopCohere() {
+        guard engine.isRunning, !releasePending, recordingRouteIsCurrent() else { return }
+        releasePending = true; busy = true; quiet?.cancel(); quietAudio.end(); releaseKeys()
+        talkPen.stop(fade: true); talkReleased = true
+        if dictating { dictateSeconds = Date().timeIntervalSince(began); dictateReleased = Date() }
+        js("think"); js("line", "· Cohere 한국어 음성 인식 중…")
+        let id = listenID
+        engine.stop { [weak self] in
+            guard let self, self.listenID == id, self.releasePending else { return }
+            guard self.recordingRouteIsCurrent() else { self.wakeTick(); return }
+            let pcm = self.cohereAudio.snapshot()
+            guard self.cohereAudio.hasVoice, pcm.count >= 8000 else {
+                self.hush(); self.js("msg", "말소리를 듣지 못했습니다. 다시 호출해 주세요."); self.wakeTick(); return
+            }
+            let language = Locale(identifier: Prefs.str("speechLanguage")).language.languageCode?.identifier ?? "ko"
+            self.cohereRequest = CohereWorker.shared.transcribe(pcm, language: language) { [weak self] result in
+                guard let self, self.listenID == id, self.releasePending else { return }
+                guard self.recordingRouteIsCurrent() else { self.wakeTick(); return }
+                self.cohereRequest = nil
+                switch result {
+                case .failure(let error):
+                    self.hush(); self.speechIssue = error.localizedDescription
+                    self.js("msg", error.localizedDescription); self.wakeTick()
+                case .success(let confirmed):
+                    guard !confirmed.isEmpty else {
+                        self.hush(); self.js("msg", "요청을 알아듣지 못했습니다. 다시 호출해 주세요."); self.wakeTick(); return
+                    }
+                    self.releasePending = false; self.cohereListen = false
+                    self.cohereAudio.reset()
+                    self.stops += 1; self.listenID += 1; self.clickTalk = false; self.toggleTalk = false
+                    self.text = confirmed; self.speechTrace?.mark("final_text"); self.js("words", confirmed)
+                    self.dictating ? self.finishDictation() : self.finish()
+                }
+            }
+        }
+    }
     func stop() {
+        if cohereListen { stopCohere(); return }
         guard engine.isRunning, !whisperReleasing, !releasePending, !clickTalk || text.isEmpty == false else { return }
         releasePending = true
         sampleTalkPointer(); talkReleased = true; talkPen.stop(fade:true)
@@ -7468,7 +7793,12 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, WKNavigationDelega
             app.js("language", Prefs.uiLanguage)
             callJS(onboarding.web, "i18n.setLanguage", [Prefs.uiLanguage])
         }
-        if ["speechModel", "speechLanguage"].contains(k) { app.prepareSpeech() }
+        if ["speechModel", "speechLanguage"].contains(k) {
+            app.stopWake()
+            if app.engine.isRunning || app.releasePending { app.hush() }
+            if k == "speechModel", v as? String != "cohere" { CohereWorker.shared.stop() }
+            app.prepareSpeech(); app.wakeRetry = .distantPast; app.wakeTick()
+        }
         if k == "whisperModel" { Whisper.shared.restart(); send("whisper", Whisper.shared.status()) }
         if k == "improve" { Prefs.set("improveAsked", true) }   // any answer, here or in setup or the card, is the answer
         if k == "speak" { app.unwarm(); if v as? Bool == false { app.shush() } }

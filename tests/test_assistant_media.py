@@ -596,6 +596,12 @@ class MediaAdapterTests(unittest.TestCase):
         adapter, _ = self.adapter(output)
         self.assertEqual(adapter.handle("유튜브 열어"), "유튜브를 열었어요.")
 
+    def test_contradictory_success_receipt_does_not_confirm_a_player_action(self):
+        for fields in ({"error": "browser"}, {"isError": True}):
+            with self.subTest(fields=fields):
+                adapter, _ = self.adapter(listed(FIRST), {**changed("pause", FIRST, paused=True), **fields})
+                self.assertIn("확인할 수", adapter.handle("영상 멈춰"))
+
     def test_timeout_missing_binary_and_corrupt_receipts_are_failures(self):
         for output in (
             subprocess.TimeoutExpired("aside", 1), FileNotFoundError("aside"),
@@ -755,7 +761,11 @@ class MediaScriptTests(unittest.TestCase):
             ["node", "-e", self.HARNESS, json.dumps(request), fixture, str(SCRIPT), json.dumps(target)],
             capture_output=True, check=True, text=True, timeout=3,
         )
-        receipt, details = [json.loads(line) for line in process.stdout.splitlines()]
+        receipt_line, details_line = process.stdout.splitlines()
+        prefix = "ATTICUS_MEDIA_RECEIPT_V1 "
+        self.assertTrue(receipt_line.startswith(prefix), "The media receipt needs its own console frame")
+        receipt = json.loads(receipt_line[len(prefix):])
+        details = json.loads(details_line)
         return receipt["atticusMedia"], details
 
     def test_static_script_releases_borrowed_player_after_listing_or_action(self):
