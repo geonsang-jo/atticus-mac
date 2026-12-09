@@ -1,6 +1,7 @@
 """Persistent local Cohere ASR over JSON lines; no microphone or app control.
 
-stdin requests contain base64 little-endian float32, mono 16 kHz PCM. stdout
+stdin requests contain base64 little-endian float32, mono 16 kHz PCM. Finite
+capture peaks are clamped to [-1, 1]; NaN and infinity are rejected. stdout
 is reserved for protocol records; imports and model output go to stderr.
 Prepare the pinned local runtime with scripts/setup-cohere.sh before launch.
 """
@@ -25,6 +26,7 @@ MAX_PCM_BYTES = MAX_SAMPLES * 4
 MAX_AUDIO_CHARACTERS = 4 * ((MAX_PCM_BYTES + 2) // 3)
 MAX_REQUEST_BYTES = MAX_AUDIO_CHARACTERS + 4096
 LANGUAGES = frozenset({"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh", "auto"})
+_NORMALIZATION_REPORTED = False
 
 
 def _emit(output, message):
@@ -37,6 +39,7 @@ def _error(error):
 
 
 def _request(payload):
+    global _NORMALIZATION_REPORTED
     if not isinstance(payload, dict):
         raise ValueError("request must be an object")
     request_id = payload.get("id")
@@ -60,8 +63,21 @@ def _request(payload):
     samples.frombytes(pcm)
     if sys.byteorder != "little":
         samples.byteswap()
-    if any(not math.isfinite(sample) or abs(sample) > 1 for sample in samples):
-        raise ValueError("audio samples must be finite normalized float32 in [-1, 1]")
+    clipped, peak = 0, 0.0
+    for index, sample in enumerate(samples):
+        if not math.isfinite(sample):
+            raise ValueError("audio samples must be finite float32")
+        if sample > 1:
+            samples[index] = 1.0
+            clipped += 1
+            peak = max(peak, sample)
+        elif sample < -1:
+            samples[index] = -1.0
+            clipped += 1
+            peak = max(peak, -sample)
+    if clipped and not _NORMALIZATION_REPORTED:
+        print(f"Cohere PCM: normalized clipped={clipped}/{len(samples)} peak={peak:.6g}", file=sys.stderr, flush=True)
+        _NORMALIZATION_REPORTED = True
     return request_id, samples, language
 
 

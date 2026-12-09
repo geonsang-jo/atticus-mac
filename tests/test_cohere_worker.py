@@ -85,14 +85,22 @@ class CohereWorkerTests(unittest.TestCase):
         self.assertEqual(out[-1]["id"], "valid")
         self.assertEqual(len(transcriber.calls), 1)
 
-    def test_rejects_nonfinite_and_out_of_range_pcm(self):
+    def test_rejects_nonfinite_pcm(self):
         invalid = []
-        for sample in [math.nan, math.inf, -math.inf, 1.01]:
+        for sample in [math.nan, math.inf, -math.inf]:
             pcm = struct.pack("<f", sample) * 3200
             invalid.append(self.request(audio=base64.b64encode(pcm).decode()))
         _, out, transcriber = self.run_stream(invalid)
         self.assertTrue(all(item["type"] == "error" for item in out[1:]))
         self.assertEqual(transcriber.calls, [])
+
+    def test_finite_capture_peaks_are_clamped_before_model(self):
+        values = [1.01, 2.0, -2.0, 0.25, -0.5, 0.0, 1.0, -1.0] * 400
+        pcm = struct.pack("<" + "f" * len(values), *values)
+        code, out, transcriber = self.run_stream([self.request(audio=base64.b64encode(pcm).decode())])
+        self.assertEqual(code, 0)
+        self.assertEqual(out[1]["type"], "result")
+        self.assertEqual(list(transcriber.calls[0][0][:8]), [1.0, 1.0, -1.0, 0.25, -0.5, 0.0, 1.0, -1.0])
 
     def test_thirty_second_limit_and_oversized_line_recover(self):
         maximum = struct.pack("<f", 0.02) * (16000 * 30)
